@@ -10,6 +10,12 @@ Napisy do wideo, od zera w Rust. Wczytujesz film, wybierasz język (albo tłumac
 - **Animowane napisy**: Pop, Karaoke, Ramka pod słowem, Słowo po słowie, Tylko kolor. Aktywne słowo jest podświetlane kolorem mówcy, a mówców wykrywa się automatycznie (MFCC + k-średnich). Mówcę można też zmienić ręcznie (bardzo krótkie wtrącenia typu „Nice.” warto sprawdzić).
 - **Montaż jak w CapCut**: oś czasu z miniaturami klatek, falą dźwięku i ścieżką napisów. Klipy przeciąga się myszką (reszta sama się rozsuwa, bez dziur), przycina ciągnięciem krawędzi (z przyciąganiem do granic słów i głowicy), tnie klawiszem `S`, duplikuje `⌘D`, usuwa `Delete`; `⌘Z` / `⇧⌘Z` cofa i ponawia. Napisy idą za klipami, a pauzy wycinają się dalej wewnątrz klipów. Zoom: `⌘` + kółko lub gest, `⇧←/→` skok o sekundę.
 - **Eksport**: MP4 (H.264 + AAC) z wypalonymi napisami i wyciętymi pauzami, do tego SRT zwykły i SRT z kolorowym słowem.
+- **Cięcia do innego programu** (przycisk **Cięcia ▾**): te same fragmenty co w eksporcie (montaż z osi czasu i wycięte pauzy) jako lista cięć, którą wczytujesz w swoim programie montażowym przez *Plik → Importuj*, z oryginalnym filmem w pełnej jakości:
+  - `film_ciecia.edl` (EDL CMX 3600): Premiere Pro, DaVinci Resolve, Avid, Vegas;
+  - `film_ciecia.fcpxml` (FCPXML 1.10): Final Cut Pro, DaVinci Resolve;
+  - `film_ciecia_premiere.xml` (XML Final Cut 7): Premiere Pro, DaVinci Resolve, Kdenlive.
+  
+  EDL można też skopiować do schowka. W trybie bez okna: `--cutlist`.
 
 Demo: rozmowa dwóch osób przepuszczona przez program. Pauzy wycięte (51 s → 41 s), aktywne słowo świeci kolorem mówcy (żółty / niebieski). Pełne wideo z dźwiękiem jest w [Releases](https://github.com/JakubJakubiak/TranscribVision/releases).
 
@@ -70,6 +76,7 @@ Projekt (słowa, styl, cięcia) zapisuje się obok filmu jako `film.napisy.json`
 | `media.rs` | MP4/MOV → klatki YUV 4:2:0 (H.264, HEVC 8/10-bit, obrót), audio → f32, resampling do 16 kHz |
 | `transcribe.rs` | whisper-rs, katalog i pobieranie modeli, dopasowanie granic słów do dźwięku |
 | `speakers.rs` | rozpoznawanie mówców bez modelu |
+| `cutlist.rs` | lista cięć: EDL, FCPXML, XML Premiere |
 | `project.rs` | słowa, styl, wycinanie pauz, oś czasu źródło↔wynik, plansze napisów, SRT |
 | `render.rs` | rasteryzacja czcionki, obrys (transformata odległości), cień, animacje; nakładanie na YUV |
 | `preview.rs` + `preview.wgsl` | podgląd na GPU |

@@ -393,6 +393,31 @@ impl App {
         }
     }
 
+    /// Lista cięć (montaż + wycięte pauzy) dla innych programów montażowych.
+    fn cutlist_source(&self) -> Option<(crate::cutlist::Source<'_>, project::Timeline)> {
+        let l = self.loaded.as_ref()?;
+        let (ch, rate) = l.audio.as_ref().map_or((0, 48_000), |a| (a.channels.len(), a.rate));
+        Some((crate::cutlist::Source { info: &l.info, audio_channels: ch, audio_rate: rate }, l.project.timeline(l.info.duration)))
+    }
+
+    fn export_cuts(&mut self, formats: &[crate::cutlist::Format]) {
+        let Some((src, tl)) = self.cutlist_source() else { return };
+        let n = crate::cutlist::cuts(&tl, src.info.fps).len();
+        match crate::cutlist::write_all(formats, &src, &tl) {
+            Ok(paths) => {
+                let names: Vec<String> = paths.iter().map(|p| file_name(p)).collect();
+                self.set_status(format!("Zapisano {n} fragmentów: {} (obok filmu). Wczytaj w programie montażowym: Plik → Importuj.", names.join(", ")), false);
+            }
+            Err(e) => self.set_status(format!("Błąd zapisu listy cięć: {e}"), true),
+        }
+    }
+
+    fn copy_cuts(&mut self, ctx: &egui::Context, format: crate::cutlist::Format) {
+        let Some((src, tl)) = self.cutlist_source() else { return };
+        ctx.copy_text(crate::cutlist::render(format, &src, &tl));
+        self.set_status("Skopiowano listę cięć do schowka — wklej ją do pliku albo programu montażowego.", false);
+    }
+
     fn save(&mut self) {
         let Some(l) = self.loaded.as_ref() else { return };
         match l.project.save() {
@@ -482,6 +507,32 @@ impl App {
                 if ui::ghost_button(ui, "SRT", has).on_hover_text("Zapisz napisy SRT (zwykłe i z kolorowym słowem)").clicked() {
                     self.export_srt();
                 }
+                // Lista cięć dla Premiere / DaVinci / Final Cut: te same fragmenty co w eksporcie wideo.
+                let loaded = self.loaded.is_some();
+                ui.add_enabled_ui(loaded, |ui| {
+                    ui.menu_button(RichText::new("Cięcia ▾").size(14.0), |ui| {
+                        ui.set_min_width(290.0);
+                        ui.label(RichText::new("Wycięte pauzy i montaż do innego programu").color(MUTED).size(11.5));
+                        ui.separator();
+                        for f in crate::cutlist::Format::ALL {
+                            if ui.button(format!("Zapisz {}", f.label())).clicked() {
+                                self.export_cuts(&[f]);
+                                ui.close();
+                            }
+                        }
+                        if ui.button("Zapisz wszystkie trzy").clicked() {
+                            self.export_cuts(&crate::cutlist::Format::ALL);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Kopiuj EDL do schowka").clicked() {
+                            self.copy_cuts(ui.ctx(), crate::cutlist::Format::Edl);
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_hover_text("Lista cięć (EDL / FCPXML / XML) do Premiere, DaVinci Resolve, Final Cut");
+                });
                 if ui::ghost_button(ui, "Zapisz", self.loaded.is_some()).on_hover_text("⌘S").clicked() {
                     self.save();
                 }

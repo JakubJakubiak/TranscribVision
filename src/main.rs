@@ -2,6 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod cutlist;
 mod export;
 mod media;
 mod player;
@@ -43,7 +44,7 @@ fn main() -> Result<()> {
 /// Tryb bez okna:
 /// `transcribvision cli <wideo> [--model ID|ŚCIEŻKA] [--lang pl] [--translate] [--prompt "nazwy"] [--speakers N]
 ///  [--words plik.json] [--out wynik.mp4] [--no-cut] [--anim pop|karaoke|box|bounce|color] [--frame SEK plik.ppm]
-///  [--cpu | --gpu NR]`
+///  [--cpu | --gpu NR] [--cutlist]   (--cutlist: EDL, FCPXML i XML Premiere obok filmu)`
 fn cli(args: &[String]) -> Result<()> {
     let video = PathBuf::from(args.first().context("podaj plik wideo")?);
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
@@ -92,6 +93,13 @@ fn cli(args: &[String]) -> Result<()> {
     let tl = proj.timeline(info.duration);
     let pages = proj.pages(&tl);
     eprintln!("Wycięto {:.2} s pauz ({} fragmentów), {} plansz napisów", tl.removed(info.duration), tl.segs.len(), pages.len());
+    if has("--cutlist") {
+        let (ch, rate) = audio.as_ref().map_or((0, 48_000), |a| (a.channels.len(), a.rate));
+        let src = cutlist::Source { info: &info, audio_channels: ch, audio_rate: rate };
+        for p in cutlist::write_all(&cutlist::Format::ALL, &src, &tl)? {
+            eprintln!("Lista cięć: {}", p.display());
+        }
+    }
     for w in &proj.words {
         eprintln!("  {:6.2}-{:6.2} [{}] {}", w.start, w.end, w.speaker, w.text);
     }
