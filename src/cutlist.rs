@@ -330,7 +330,8 @@ mod tests {
         assert!(x.contains("frameDuration=\"1001/30000s\""));
         // 0,5 s · 29,97 = 14,985 → 15 klatek = 15015/30000 s
         assert!(x.contains("start=\"15015/30000s\""), "{x}");
-        assert!(x.contains("src=\"file:///tmp/M%C3%B3j%20film.mp4\""), "{x}");
+        // Na Windows ścieżka dostaje literę dysku (file:///D:/tmp/…), więc sprawdzamy początek i koniec.
+        assert!(x.contains("src=\"file:///") && x.contains("/tmp/M%C3%B3j%20film.mp4\""), "{x}");
     }
 
     #[test]
