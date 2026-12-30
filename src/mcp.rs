@@ -35,6 +35,7 @@ struct JobState {
 #[derive(Default)]
 struct Server {
     job: Arc<Mutex<Option<JobState>>>,
+    editor: Option<crate::edytor::Server>,
 }
 
 pub fn serve() -> Result<()> {
@@ -256,6 +257,43 @@ impl Server {
                     "Katalog fragmentu: {0}\nPliki: oryginal.mp4 (wycinek z dźwiękiem), dane.json, scena.js, film.mjs, index.html, grafiki/\n\nZmień scena.js według opisu, a potem w tym katalogu:\n  node film.mjs arkusz podglad.jpg\n  node film.mjs wideo klip.mp4\ni podłącz wynik: attach_clip {{\"id\": {id}, \"path\": \"{0}/klip.mp4\"}}",
                     dir.display()
                 ))])
+            }
+            "edit_clip_text" => {
+                let id = id()?;
+                let p = link::read(&video)?;
+                let s = p.shots.iter().find(|s| s.id == id).context("nie ma takiego fragmentu")?;
+                let dir = crate::edytor::scene_dir(&video, s).context("ten fragment nie ma sceny; użyj prepare_fragment")?;
+                let mut d = crate::edytor::read_data(&dir)?;
+                for (key, req) in [("words", "slowa"), ("texts", "teksty")] {
+                    for c in a[key].as_array().into_iter().flatten() {
+                        let i = c["index"].as_u64().context("podaj index")? as usize;
+                        let w = d[req].get_mut(i).with_context(|| format!("{key}: nie ma pozycji {i}"))?;
+                        for (from, to) in [("text", "t"), ("from", "a"), ("to", "b")] {
+                            if !c[from].is_null() {
+                                w[to] = c[from].clone();
+                            }
+                        }
+                    }
+                }
+                if !a["words"].is_null() || !a["texts"].is_null() {
+                    crate::edytor::save_data(&dir, d)?;
+                    d = crate::edytor::read_data(&dir)?;
+                }
+                let list = |k: &str| d[k].as_array().map(|v| v.iter().enumerate().map(|(i, w)| json!({"index": i, "text": w["t"], "from": w["a"], "to": w["b"]})).collect::<Vec<_>>()).unwrap_or_default();
+                ok(json!({"dir": dir, "words": list("slowa"), "texts": list("teksty"), "next": "Po zmianie wyrenderuj scenę (node film.mjs wideo NOWA_NAZWA.mp4 w katalogu dir) i podłącz ją przez attach_clip albo poproś użytkownika o „Zapisz do filmu” w edytorze."}))
+            }
+            "open_editor" => {
+                let id = id()?;
+                let p = link::read(&video)?;
+                let s = p.shots.iter().find(|s| s.id == id).context("nie ma takiego fragmentu")?;
+                let dir = crate::edytor::scene_dir(&video, s).context("ten fragment nie ma sceny; użyj prepare_fragment")?;
+                let srv = match self.editor.take() {
+                    Some(e) => e,
+                    None => crate::edytor::Server::start()?,
+                };
+                let url = srv.open(&video, id, dir)?;
+                self.editor = Some(srv);
+                Ok(vec![text(format!("Edytor działa do końca tej sesji AI: {url}\nPodaj ten adres użytkownikowi."))])
             }
             "attach_clip" => {
                 let id = id()?;
@@ -552,7 +590,7 @@ fn words_in(p: &Project, s: &Shot) -> Vec<Value> {
         .collect()
 }
 
-fn work_dir(video: &Path, id: u64) -> PathBuf {
+pub fn work_dir(video: &Path, id: u64) -> PathBuf {
     let stem = video.file_stem().unwrap_or_default().to_string_lossy();
     video.with_file_name(format!("{stem}.montaz")).join(format!("fragment-{id}"))
 }
@@ -571,7 +609,7 @@ fn task(p: &Project, s: &Shot, info: &MediaInfo) -> Value {
 }
 
 /// Katalog roboczy fragmentu. Pliki sceny, które już są, zostają (AI mogła je zmienić).
-fn prepare(p: &Project, s: &Shot, info: &MediaInfo) -> Result<PathBuf> {
+pub fn prepare(p: &Project, s: &Shot, info: &MediaInfo) -> Result<PathBuf> {
     if !info.has_video {
         bail!("plik nie ma obrazu");
     }
@@ -590,10 +628,21 @@ fn prepare(p: &Project, s: &Shot, info: &MediaInfo) -> Result<PathBuf> {
     }
     let st = p.ai_style.for_shot(s.style.as_deref());
     let (n, d) = fps_ratio(info.fps);
-    let dane = json!({
+    let mut dane = json!({
         "szer": info.width & !1, "wys": info.height & !1, "fps": [n, d], "czas": r2(s.src1 - s.src0), "tryb": s.mode,
         "opis": s.desc, "styl": {"id": st.id, "kolory": st.hex(), "zasady": st.rules()}, "slowa": words_in(p, s), "grafiki": graf,
     });
+    // Poprawki z edytora zostają, dopóki fragment ma tę samą długość.
+    if let Some(old) = crate::edytor::read_data(&dir).ok().filter(|o| o["edytowane"] == true && o["czas"] == dane["czas"]) {
+        for k in ["slowa", "teksty", "stala_liczba", "stale_kolory", "edytowane"] {
+            if let Some(v) = old.get(k) {
+                dane[k] = v.clone();
+            }
+        }
+        if old["styl"]["id"] == dane["styl"]["id"] {
+            dane["styl"]["kolory"] = old["styl"]["kolory"].clone();
+        }
+    }
     std::fs::write(dir.join("dane.json"), serde_json::to_vec_pretty(&dane)?)?;
     // Sam wycinek oryginału, bez napisów i bez wcześniejszych klipów AI.
     let mut only = Project::new(info.path.clone());
@@ -687,6 +736,8 @@ fn tools() -> Value {
         tool("get_task", "Pełne zadanie dla fragmentu: opis sceny, zasady stylu, kolory, słowa z czasami, grafiki, wymiary klipu.", json!({"id": int("numer fragmentu")}), &["id"], true),
         tool("get_frames", "Obejrzyj klatki jako jeden obraz. source: original albo result (z klipami AI i napisami).", json!({"id": int("numer fragmentu"), "from": num("od (s)"), "to": num("do (s)"), "count": int("ile klatek, 1–12"), "times": {"type": "array", "items": {"type": "number"}, "description": "konkretne chwile (s); przy podanym id liczone od początku fragmentu"}, "source": en(&["original", "result"], "co pokazać")}), &[], true),
         tool("prepare_fragment", "Utwórz obok filmu katalog fragmentu: wycinek oryginału, dane i działający szablon sceny do zmiany.", json!({"id": int("numer fragmentu")}), &["id"], false),
+        tool("edit_clip_text", "Pokaż i popraw napisy w gotowej scenie fragmentu (słowa z czasami i inne teksty). Bez words i texts tylko je pokazuje.", json!({"id": int("numer fragmentu"), "words": {"type": "array", "description": "zmiany słów; czasy od początku fragmentu", "items": {"type": "object", "properties": {"index": {"type": "integer"}, "text": {"type": "string"}, "from": {"type": "number"}, "to": {"type": "number"}}, "required": ["index"]}}, "texts": {"type": "array", "description": "zmiany innych napisów", "items": {"type": "object", "properties": {"index": {"type": "integer"}, "text": {"type": "string"}}, "required": ["index"]}}}), &["id"], false),
+        tool("open_editor", "Uruchom edytor sceny w przeglądarce i zwróć jego adres: użytkownik sam poprawi napisy i zapisze klip do filmu.", json!({"id": int("numer fragmentu")}), &["id"], false),
         tool("attach_clip", "Podłącz gotowy klip do fragmentu. Obraz zmieni się tylko w tym zakresie; dźwięk zostaje.", json!({"id": int("numer fragmentu"), "path": st("pełna ścieżka MP4/MOV"), "mode": en(&modes, "replace: podmień obraz, overlay: nałóż z zielonego tła"), "hide_captions": boo("true, gdy klip sam pokazuje słowa: napisy programu znikną w tym fragmencie"), "note": st("krótko: co zrobiono")}), &["id", "path"], false),
         tool("add_fragment", "Dodaj fragment do przerobienia.", json!({"from": num("od (s)"), "to": num("do (s)"), "description": st("opis sceny"), "style": en(&ids, "styl tylko dla fragmentu")}), &["from", "to", "description"], false),
         tool("update_fragment", "Zmień opis, zakres, stan, notatkę, styl lub włączenie fragmentu.", json!({"id": int("numer fragmentu"), "from": num("od (s)"), "to": num("do (s)"), "description": st("opis sceny"), "status": en(&["todo", "in_progress", "ready", "needs_fix"], "stan"), "note": st("wiadomość dla użytkownika"), "enabled": boo("czy pokazywać klip"), "hide_captions": boo("ukryj napisy programu w tym fragmencie"), "mode": en(&modes, "sposób użycia klipu"), "style": en(&ids, "styl fragmentu")}), &["id"], false),

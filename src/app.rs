@@ -50,6 +50,8 @@ pub(crate) enum JobMsg {
     /// Pobrany film do otwarcia.
     VideoReady(PathBuf),
     YtdlpReady,
+    /// Scena fragmentu gotowa do edycji.
+    SceneReady(u64, PathBuf),
     Failed(String),
 }
 
@@ -441,7 +443,7 @@ impl App {
         }
     }
 
-    fn poll_jobs(&mut self) {
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 JobMsg::Progress(p, s, d) => {
@@ -478,6 +480,10 @@ impl App {
                 JobMsg::VideoReady(p) => {
                     self.job = None;
                     self.pending_open = Some(p);
+                }
+                JobMsg::SceneReady(id, dir) => {
+                    self.job = None;
+                    self.show_editor(ctx, id, dir);
                 }
                 JobMsg::YtdlpReady => {
                     self.job = None;
@@ -1184,7 +1190,7 @@ impl eframe::App for App {
         if let Some(p) = dropped.into_iter().next() {
             self.open(&p, &ctx);
         }
-        self.poll_jobs();
+        self.poll_jobs(&ctx);
         self.sync_link(&ctx);
         self.refresh();
 

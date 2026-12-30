@@ -19,7 +19,7 @@ function obrazek(i, x, y, h, rot = 0) { const im = IMG[i]; if (!im) return; cons
 
 // ── Układ słów: zdania z wierszami dopasowanymi do kadru ──
 function uloz() {
-  const S = D.slowa, spojnik = w => w.replace(/[^\p{L}]/gu, '').length <= 3;
+  const S = D.slowa.filter(s => s.t.trim()), spojnik = w => w.replace(/[^\p{L}]/gu, '').length <= 3;
   let z = [];
   const zamknij = () => { if (z.length) ZD.push({ sl: z }); z = []; };
   S.forEach((s, i) => { z.push({ ...s }); const n = S[i + 1]; if (!n || /[.?!…]$/.test(s.t) || n.a - s.b > .7 || z.length >= 6) zamknij(); });
@@ -80,8 +80,15 @@ window.render = t => {
   if (i && p < 1 && D.tryb != 'overlay') { scena(ZD[i - 1], i - 1, t); g.save(); wytnij(i % 3, p); scena(ZD[i], i, t); g.restore(); }
   else scena(ZD[i], i, t);
 };
+// Dla edytora: numer słowa pod punktem (x, y) w chwili t albo -1.
+window.slowoPod = (x, y, t) => {
+  let q = ZD.find(q => t >= q.a && t < q.b) ?? ZD.at(-1); if (!q) return -1;
+  const z = q.sk * (1 + .035 * cl((t - q.a) / 4)), r = .04 - .012 * Math.sin(t * .9), a = (x - W / 2) / z, b = (y - H / 2) / z;
+  const px = a * Math.cos(r) - b * Math.sin(r), py = a * Math.sin(r) + b * Math.cos(r) + q.h / 2;
+  return q.sl.find(s => Math.abs(px - s.x) < s.w * .55 && py > s.y - s.f && py < s.y + s.f * .3)?.nr ?? -1;
+};
 window.init = async d => {
-  D = d; W = cv.width = d.szer; H = cv.height = d.wys; U = Math.min(W, H); [K, P, J, A] = d.styl.kolory;
+  D = d; ZD = []; IMG = []; d.slowa.forEach((s, i) => s.nr = i); W = cv.width = d.szer; H = cv.height = d.wys; U = Math.min(W, H); [K, P, J, A] = d.styl.kolory;
   for (const s of d.grafiki) { const im = new Image(); im.src = s; await im.decode(); IMG.push(im); }
   await document.fonts.ready; uloz();
 };

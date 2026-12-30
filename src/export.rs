@@ -143,6 +143,56 @@ pub fn export_mp4(proj: &Project, info: &MediaInfo, audio: Option<&Audio>, out: 
     Ok(())
 }
 
+/// Koder klipu bez dźwięku, klatka po klatce (edytor sceny).
+pub struct ClipEncoder {
+    enc: H264Encoder,
+    mux: Mp4Writer<std::fs::File>,
+    track: usize,
+    den: u32,
+    n: i64,
+}
+
+impl ClipEncoder {
+    pub fn new(out: &Path, w: usize, h: usize, num: u32, den: u32, crf: f32) -> Result<Self> {
+        if num == 0 || den == 0 {
+            bail!("zła liczba klatek na sekundę");
+        }
+        let mut cfg = EncoderConfig::new(w as u32, h as u32, num, den);
+        cfg.format = PacketFormat::LengthPrefixed;
+        cfg.preset = Preset::Balanced;
+        cfg.rate = RateControl::Crf(crf);
+        cfg.bframes = 0;
+        // Częste klatki kluczowe: klip jest krótki, a w oknie ma się szybko przewijać.
+        cfg.keyint = (num / den).max(1);
+        let enc = H264Encoder::new(cfg).map_err(|e| anyhow!("enkoder H.264: {e:?}"))?;
+        let avcc = AvcConfig::parse(&enc.avcc()).map_err(|e| anyhow!("avcC: {e}"))?;
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(out)?;
+        let mut mux = Mp4Writer::new(file, WriterOptions::new(Brand::Mp4)).map_err(|e| anyhow!("MP4: {e}"))?;
+        let track = mux.add_track(TrackConfig::new(SampleEntry::avc(avcc, w as u16, h as u16), num)).map_err(|e| anyhow!("MP4: {e}"))?;
+        Ok(ClipEncoder { enc, mux, track, den, n: 0 })
+    }
+
+    fn write(&mut self, pkts: Vec<craft_video::h264::Packet>) -> Result<()> {
+        for pk in pkts {
+            self.mux.write_sample(self.track, WriteSample { data: &pk.data, duration: self.den, composition_offset: 0, is_sync: pk.keyframe }).map_err(|e| anyhow!("MP4: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn push(&mut self, f: &Frame) -> Result<()> {
+        let p = self.enc.encode(&YuvFrame { y: &f.y, u: &f.u, v: &f.v, y_stride: f.w, uv_stride: f.cw() }, self.n).map_err(|e| anyhow!("H.264: {e:?}"))?;
+        self.n += 1;
+        self.write(p)
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        let p = self.enc.flush();
+        self.write(p)?;
+        self.mux.finish_faststart().map_err(|e| anyhow!("MP4: {e}"))?;
+        Ok(())
+    }
+}
+
 fn crop_even(f: Frame, w: usize, h: usize) -> Frame {
     if f.w == w && f.h == h {
         return f;

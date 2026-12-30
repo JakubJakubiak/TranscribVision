@@ -56,6 +56,19 @@ Styl i kolory (tło, główny, jasny, dodatek) wybiera użytkownik. Trzymaj się
 - Whisper wciąga ciszę w pierwsze słowo i w śpiewie potrafi zacząć wers do 0,8 s za wcześnie. Gdy słowo na ekranie wyprzedza głos, popraw czas w `scena.js`.
 - Białe tło grafiki usuwaj zalewaniem od krawędzi; osobno sprawdź dziury zamknięte we włosach.
 
+## Poprawki w gotowym klipie
+
+Użytkownik może sam poprawić napisy w edytorze (przycisk „Edytuj napisy na obrazie”, u Ciebie `open_editor`). Żeby to działało w Twojej scenie:
+
+- Katalog klipu zawiera `index.html` z jednym elementem `<canvas>`, `scena.js` i `dane.json`.
+- `window.init(dane)` przygotowuje scenę (może zwracać Promise), a `window.render(t)` rysuje klatkę.
+- Wszystkie słowa bierz z `dane.slowa` (`t` tekst, `a` początek, `b` koniec), a inne napisy z `dane.teksty` (`opis`, `t`, opcjonalnie `czas`, od którego je widać). Nie wpisuj tekstu na stałe w kod.
+- `window.slowoPod(x, y, t)` zwraca numer słowa pod kursorem albo -1. Dzięki temu działa klikanie na obrazie.
+- Gdy układ zależy od liczby słów, ustaw w `dane.json` `"stala_liczba": true`. Gdy kolory są wpisane w scenę, ustaw `"stale_kolory": true`.
+- Puste słowo ma zniknąć, a nie zepsuć układ.
+
+Małą zmianę tekstu lub czasu zrób przez `edit_clip_text`, wyrenderuj scenę pod nową nazwą i podłącz. Poprawki użytkownika mają znacznik `edytowane` i `prepare_fragment` ich nie nadpisuje.
+
 ## Zwykły montaż
 
 Do zmian bez grafiki służą: `cut_range` (wytnij zakres), `set_clips` (kolejność ujęć), `cut_words` (wytnij słowa), `set_captions` (wygląd napisów), `transcribe`, `export_video`. Wszystkie czasy to sekundy w pliku źródłowym. Użytkownik może cofnąć zmianę w oknie przez ⌘Z.

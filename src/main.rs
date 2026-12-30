@@ -3,6 +3,7 @@
 
 mod app;
 mod cutlist;
+mod edytor;
 mod export;
 mod link;
 mod mcp;
@@ -37,6 +38,21 @@ fn main() -> Result<()> {
     // Serwer dla Claude i innych AI. Bez podpinania konsoli: stdin i stdout to protokół.
     if args.first().map(String::as_str) == Some("mcp") {
         return mcp::serve();
+    }
+    // `transcribvision edytor <film> <numer fragmentu>`: edytor sceny bez okna programu.
+    if args.first().map(String::as_str) == Some("edytor") {
+        #[cfg(windows)]
+        attach_console();
+        let video = PathBuf::from(args.get(1).context("podaj film")?).canonicalize()?;
+        let id: u64 = args.get(2).context("podaj numer fragmentu")?.parse()?;
+        let p = link::read(&video)?;
+        let s = p.shots.iter().find(|s| s.id == id).context("nie ma takiego fragmentu")?;
+        let dir = edytor::scene_dir(&video, s).context("ten fragment nie ma jeszcze sceny")?;
+        let srv = edytor::Server::start()?;
+        println!("{}", srv.open(&video, id, dir)?);
+        loop {
+            std::thread::park();
+        }
     }
     // `transcribvision pobierz <adres> [katalog]`
     if args.first().map(String::as_str) == Some("pobierz") {

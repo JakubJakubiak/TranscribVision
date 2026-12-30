@@ -1,0 +1,69 @@
+<!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Edytor napisów · TranscribVision</title>
+<style>
+:root{--bg:#0a0a0f;--card:#16161f;--hi:#1f1f2b;--b:#2b2b3a;--t:#ececf2;--m:#a0a0b4;--a:#8b5cf6;--a2:#ec4899}
+*{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--t);font:14px/1.4 -apple-system,"Segoe UI",system-ui,sans-serif;display:grid;grid-template:auto 1fr auto/minmax(0,1fr) 400px;height:100vh}
+header{grid-column:1/-1;display:flex;gap:12px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--b)}h1{font-size:15px;margin:0}header small{color:var(--m);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button{font:inherit;color:var(--t);background:var(--hi);border:1px solid var(--b);border-radius:9px;padding:7px 12px;cursor:pointer}button:hover{border-color:var(--a)}button:disabled{opacity:.45;cursor:default}button.g{background:linear-gradient(90deg,var(--a),var(--a2));border:0;color:#fff;font-weight:600}
+:focus-visible{outline:2px solid var(--a);outline-offset:1px}
+#sc{position:relative;overflow:hidden;margin:14px}#sc iframe{position:absolute;border:0;transform-origin:0 0;background:#000;border-radius:0}#klik{position:absolute;cursor:text}
+
+aside{border-left:1px solid var(--b);overflow:auto;padding:12px}aside h2{font-size:13px;color:var(--m);margin:14px 0 6px;font-weight:600}aside h2:first-child{margin-top:0}
+.w{display:grid;grid-template-columns:minmax(0,1fr) 72px 72px auto;gap:5px;padding:4px;border-radius:9px;border:1px solid transparent}.w.on{background:var(--hi);border-color:var(--a)}
+.x{display:grid;grid-template-columns:120px minmax(0,1fr);gap:8px;align-items:center;padding:3px 4px;color:var(--m)}
+input{font:inherit;color:var(--t);background:#0c0c12;border:1px solid var(--b);border-radius:7px;padding:5px 7px;width:100%}input[type=number]{font-variant-numeric:tabular-nums;font-size:12.5px}input[type=color]{padding:2px;height:34px}
+.k{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;color:var(--m);font-size:12px}
+.w button{padding:3px 8px;color:var(--m)}
+footer{grid-column:1/-1;border-top:1px solid var(--b);padding:10px 16px}#r{display:flex;gap:10px;align-items:center;margin-bottom:8px}#cz{font-variant-numeric:tabular-nums;color:var(--m)}#st{margin-left:auto;color:var(--m)}#st.e{color:#fca5a5}
+#os{position:relative;height:40px;background:var(--card);border-radius:9px;overflow:hidden;cursor:pointer;touch-action:none}#os i{position:absolute;top:8px;bottom:8px;background:#8b5cf655;border-left:2px solid var(--a);font:11px/24px system-ui;overflow:hidden;white-space:nowrap;padding-left:4px;font-style:normal}#gl{position:absolute;top:0;bottom:0;width:2px;background:#fff;pointer-events:none}
+#pr{height:4px;background:var(--hi);border-radius:2px;margin-top:8px;overflow:hidden;visibility:hidden}#pr b{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--a),var(--a2))}
+#pole{position:absolute;font-size:22px;padding:6px 10px;border-radius:8px;border:2px solid var(--a);background:#0a0a0ff2;color:#fff;width:300px;max-width:90%;transform:translate(-50%,-50%);z-index:3}
+@media(max-width:900px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 45vh 1fr auto}aside{border-left:0;border-top:1px solid var(--b)}}
+</style>
+<header><h1>Edytor napisów</h1><small id="nz"></small><button id="cof" disabled>Cofnij</button><button id="pon" disabled>Ponów</button><button id="ren" class="g">Zapisz do filmu</button></header>
+<div id="sc"><iframe id="f" title="Podgląd sceny"></iframe><div id="klik"></div></div>
+<aside><div id="lista"></div></aside>
+<footer><div id="r"><button id="gr" aria-label="Odtwórz">▶</button><span id="cz"></span><span id="st" role="status"></span></div><div id="os"><div id="gl"></div></div><div id="pr"><b></b></div></footer>
+<video id="au" preload="auto" playsinline style="display:none"></video>
+<script>
+const $=i=>document.getElementById(i),fr=$('f'),au=$('au');let D,t=0,gra=false,gotowa=false,render=false,his=[],poz=0,t0=0,z0=0,dzw=false,wersja=0,brudne=false,zmZapisu=0;
+const api=async(a,b,o)=>{const r=await fetch(a,{method:'POST',body:b,...o}),j=await r.json();if(!r.ok)throw Error(j.blad||r.status);return j};
+const stan=(s,e)=>{$('st').textContent=s;$('st').className=e?'e':''};
+const fmt=x=>`${Math.floor(x/60)}:${(x%60).toFixed(2).padStart(5,'0')}`;
+const okno=()=>fr.contentWindow;
+function uloz(){const b=$('sc').getBoundingClientRect(),k=Math.min(b.width/D.szer,b.height/D.wys),x=(b.width-D.szer*k)/2,y=(b.height-D.wys*k)/2;fr.style.width=D.szer+'px';fr.style.height=D.wys+'px';fr.style.transform=`translate(${x}px,${y}px) scale(${k})`;Object.assign($('klik').style,{left:x+'px',top:y+'px',width:D.szer*k+'px',height:D.wys*k+'px'})}
+// Każda zmiana wczytuje scenę od nowa: działa też ze scenami, które nie umieją się przebudować.
+async function wczytaj(){const w=++wersja;gotowa=false;await new Promise(r=>{fr.onload=r;fr.src='p/index.html?'+w});if(w!=wersja)return;let bl=null;okno().addEventListener('error',e=>bl=e.message);try{await okno().init(JSON.parse(JSON.stringify(D)))}catch(e){bl=e.message}if(w!=wersja)return;if(bl)return stan('Scena zgłosiła błąd: '+bl,1);gotowa=true;rysuj()}
+function rysuj(){if(gotowa&&!render)try{okno().render(Math.min(t,D.czas-.001))}catch(e){stan('Scena zgłosiła błąd: '+e.message,1)}$('cz').textContent=fmt(t)+' / '+fmt(D.czas);$('gl').style.left=t/D.czas*100+'%';let akt=null;document.querySelectorAll('.w').forEach((e,i)=>{const s=D.slowa[i],on=s&&t>=s.a&&t<s.b;if(on&&!e.classList.contains('on'))akt=e;e.classList.toggle('on',on)});if(akt&&!$('lista').contains(document.activeElement))akt.scrollIntoView({block:'nearest'})}
+function idz(x){t=Math.max(0,Math.min(D.czas,x));if(dzw)au.currentTime=t;t0=performance.now();z0=t;rysuj()}
+function graj(on){gra=on;$('gr').textContent=on?'❚❚':'▶';$('gr').setAttribute('aria-label',on?'Pauza':'Odtwórz');if(on){if(t>=D.czas-.05)idz(0);t0=performance.now();z0=t;if(dzw)au.play().catch(()=>dzw=false)}else au.pause()}
+(function petla(){if(gra&&D){t=dzw?au.currentTime:z0+(performance.now()-t0)/1000;if(t>=D.czas){t=D.czas;graj(false)}rysuj()}requestAnimationFrame(petla)})();
+let op;function zmiana(){his.length=++poz;his.push(JSON.stringify(D));brudne=true;przyciski();odswiez()}
+function odswiez(){clearTimeout(op);const nr=++zmZapisu;op=setTimeout(async()=>{pasek();wczytaj();const zle=sprawdz();if(zle)return stan(zle,1);try{await api('dane',JSON.stringify(D));if(nr==zmZapisu)stan('Zapisano zmiany. Kliknij „Zapisz do filmu”, gdy skończysz.')}catch(e){stan(e.message,1)}},220)}
+function sprawdz(){for(const s of D.slowa)if(!(s.a>=0&&s.b>s.a&&s.b<=D.czas+.05))return `Popraw czas słowa „${s.t}”.`;return null}
+function przyciski(){$('cof').disabled=!poz;$('pon').disabled=poz>=his.length-1}
+function krok(k){if(poz+k<0||poz+k>=his.length)return;poz+=k;D=JSON.parse(his[poz]);brudne=true;przyciski();lista();odswiez()}
+function pole(o,k,opis,typ){const e=document.createElement('input');e.value=typ=='number'?(+o[k]).toFixed(2):o[k];e.setAttribute('aria-label',opis);if(typ){e.type=typ;e.step=.05;e.min=0;e.max=D.czas}
+ e.onchange=()=>{const v=typ=='number'?+e.value:e.value;if(typ=='number'&&(e.value===''||!isFinite(v)))return e.value=(+o[k]).toFixed(2);o[k]=v;zmiana()};return e}
+function lista(){const L=$('lista');L.textContent='';const h=x=>{const e=document.createElement('h2');e.textContent=x;L.append(e)};
+ h('Słowa: tekst, od, do (s)');D.slowa.forEach((s,i)=>{const e=document.createElement('div');e.className='w';const p=pole(s,'t','Słowo '+(i+1));p.onfocus=()=>{if(!gra&&(t<s.a||t>=s.b))idz((s.a+s.b)/2)};e.append(p,pole(s,'a','Początek','number'),pole(s,'b','Koniec','number'));
+  const u=document.createElement('button');if(D.stala_liczba){u.textContent='↦';u.title='Początek słowa w miejscu głowicy';u.onclick=()=>{if(t<s.b-.05){s.a=+t.toFixed(2);lista();zmiana()}else stan('Głowica jest za końcem tego słowa.',1)}}else{u.textContent='✕';u.title='Usuń słowo';u.onclick=()=>{D.slowa.splice(i,1);lista();zmiana()}}e.append(u);L.append(e)});
+ if(!D.stala_liczba){const b=document.createElement('button');b.textContent='+ Dodaj słowo w miejscu głowicy';b.style.marginTop='6px';b.onclick=()=>{const a=+Math.min(t,D.czas-.2).toFixed(2);const n={t:'nowe',a,b:+Math.min(D.czas,a+.5).toFixed(2)};D.slowa.push(n);D.slowa.sort((x,y)=>x.a-y.a);lista();zmiana();document.querySelectorAll('.w')[D.slowa.indexOf(n)].querySelector('input').select()};L.append(b)}
+ if(D.teksty?.length){h('Inne napisy');D.teksty.forEach(x=>{const e=document.createElement('label');e.className='x';const s=document.createElement('span');s.textContent=x.opis;const p=pole(x,'t',x.opis);p.onfocus=()=>x.czas!=null&&!gra&&idz(x.czas);e.append(s,p);L.append(e)})}
+ if(D.styl?.kolory&&!D.stale_kolory){h('Kolory');const k=document.createElement('div');k.className='k';['Tło','Główny','Jasny','Dodatek'].forEach((n,i)=>{const l=document.createElement('label'),c=document.createElement('input');c.type='color';c.value=D.styl.kolory[i];c.onchange=()=>{D.styl.kolory[i]=c.value;zmiana()};l.append(n,c);k.append(l)});L.append(k)}}
+function pasek(){document.querySelectorAll('#os i').forEach(e=>e.remove());D.slowa.forEach(s=>{const e=document.createElement('i');e.textContent=s.t;e.style.left=s.a/D.czas*100+'%';e.style.width=Math.max(.1,(s.b-s.a)/D.czas*100)+'%';$('os').prepend(e)})}
+// Kliknięcie słowa na obrazie: poprawka w miejscu (scena podaje, co leży pod kursorem).
+$('klik').onclick=e=>{if(render)return;const byl=gra;if(gra)graj(false);if(document.getElementById('pole'))return;const r=$('klik').getBoundingClientRect(),x=(e.clientX-r.left)/r.width*D.szer,y=(e.clientY-r.top)/r.height*D.wys;let i=-1;try{i=okno().slowoPod?.(x,y,t)??-1}catch{}if(i<0||!D.slowa[i])return byl||graj(true);
+ const p=document.createElement('input');p.id='pole';p.value=D.slowa[i].t;p.setAttribute('aria-label','Popraw słowo');const b=$('sc').getBoundingClientRect();p.style.left=e.clientX-b.left+'px';p.style.top=e.clientY-b.top+'px';$('sc').append(p);p.focus();p.select();let ok=true;p.onkeydown=k=>{k.stopPropagation();if(k.key=='Enter')p.blur();if(k.key=='Escape'){ok=false;p.blur()}};p.onblur=()=>{const v=p.value;p.remove();if(ok&&v!=D.slowa[i].t){D.slowa[i].t=v;lista();zmiana()}}};
+$('os').onpointerdown=e=>{const r=$('os').getBoundingClientRect(),m=q=>idz((q.clientX-r.left)/r.width*D.czas);m(e);$('os').setPointerCapture(e.pointerId);$('os').onpointermove=m;$('os').onpointerup=()=>$('os').onpointermove=null};
+$('gr').onclick=()=>graj(!gra);$('cof').onclick=()=>krok(-1);$('pon').onclick=()=>krok(1);
+onkeydown=e=>{if(e.target.tagName=='INPUT'||render)return;if(e.code=='Space'&&e.target.tagName!='BUTTON'){e.preventDefault();graj(!gra)}if((e.metaKey||e.ctrlKey)&&e.code=='KeyZ'){e.preventDefault();krok(e.shiftKey?1:-1)}if(e.code=='ArrowLeft'||e.code=='ArrowRight')idz(t+(e.code=='ArrowLeft'?-1:1)*(e.shiftKey?1:D.fps[1]/D.fps[0]))};
+let stop=false;$('ren').onclick=async()=>{if(render){stop=true;return}const zle=sprawdz();if(zle)return stan(zle,1);graj(false);stop=false;clearTimeout(op);
+ try{await api('dane',JSON.stringify(D));await wczytaj();if(!gotowa)return;render=true;$('ren').textContent='Przerwij';$('pr').style.visibility='visible';document.querySelector('aside').inert=true;$('cof').disabled=$('pon').disabled=true;
+  const i=await api('render/start'),fps=D.fps[0]/D.fps[1],o=new OffscreenCanvas(i.szer,i.wys),g=o.getContext('2d',{willReadFrequently:true}),st=performance.now();const c=okno().document.querySelector('canvas');let czek=Promise.resolve();
+  for(let n=0;n<i.klatki;n++){if(stop){await czek;await api('render/stop');throw Error('Przerwano. Film zostaje bez zmian.')}okno().render(n/fps);g.drawImage(c,0,0,i.szer,i.wys);const px=g.getImageData(0,0,i.szer,i.wys).data;await czek;czek=api('render/klatka?n='+n,px);czek.catch(()=>{});
+   if(n%5==0){$('pr').firstChild.style.width=n/i.klatki*100+'%';const s=(performance.now()-st)/1000;stan(`Zapisuję ${Math.round(n/i.klatki*100)}%`+(s>3?`, zostało ok. ${Math.ceil(s/(n+1)*(i.klatki-n))} s`:'')+'. Nie zamykaj tej karty.')}}
+  await czek;stan('Kończę zapis…');await api('render/koniec');brudne=false;stan('Gotowe. Zmiany są już w filmie, wróć do TranscribVision.')}
+ catch(e){stan(e.message,1)}finally{render=false;$('ren').textContent='Zapisz do filmu';$('pr').style.visibility='hidden';$('pr').firstChild.style.width=0;document.querySelector('aside').inert=false;przyciski();rysuj()}};
+onbeforeunload=e=>{if(render||brudne)e.preventDefault()};
+(async()=>{try{const i=await(await fetch('info')).json();$('nz').textContent=`${i.film}, fragment ${i.fragment}. Kliknij słowo na obrazie, żeby je poprawić.`;D=await(await fetch('p/dane.json')).json();if(i.dzwiek){dzw=true;au.src='p/oryginal.mp4';au.onerror=()=>dzw=false}his=[JSON.stringify(D)];lista();pasek();uloz();new ResizeObserver(uloz).observe($('sc'));const s=D.slowa[0];if(s)t=Math.min(D.czas/2,s.a+.5);if(dzw)au.onloadedmetadata=()=>au.currentTime=t;await wczytaj();const pu=Object.keys(D.slowa).length;if(!pu)stan('Ten fragment nie ma słów. Dodaj je z prawej.')}catch(e){stan('Nie udało się wczytać sceny: '+e.message,1)}})();
+</script></html>

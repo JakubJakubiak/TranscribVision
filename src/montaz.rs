@@ -37,6 +37,7 @@ pub struct AiView {
     mtime: Option<std::time::SystemTime>,
     active: link::Active,
     checked: Instant,
+    editor: Option<crate::edytor::Server>,
 }
 
 impl Default for AiView {
@@ -56,6 +57,7 @@ impl Default for AiView {
             mtime: None,
             active: link::Active::default(),
             checked: Instant::now(),
+            editor: None,
         }
     }
 }
@@ -222,6 +224,55 @@ impl App {
         });
     }
 
+    /// Otwórz scenę fragmentu w edytorze; gdy jej nie ma, najpierw zrób ją z szablonu.
+    fn open_editor(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(l) = self.loaded.as_ref() else { return };
+        let Some(s) = l.project.shots.iter().find(|s| s.id == id).cloned() else { return };
+        // Edytor zapisuje klip do pliku projektu, więc okno musi go śledzić.
+        if !self.ai.link {
+            self.ai.link = true;
+            self.ai.mtime = None;
+        }
+        if self.ai.editor.is_none() {
+            match crate::edytor::Server::start() {
+                Ok(e) => self.ai.editor = Some(e),
+                Err(e) => {
+                    self.status = format!("Edytor: {e:#}");
+                    self.status_error = true;
+                    return;
+                }
+            }
+        }
+        match crate::edytor::scene_dir(&l.info.path, &s) {
+            Some(dir) => self.show_editor(ctx, id, dir),
+            None => {
+                let (p, info, tx) = (l.project.clone(), l.info.clone(), self.tx.clone());
+                self.job = Some(Job::new("Przygotowanie sceny", "Wycinanie fragmentu", Vec::new(), Arc::new(AtomicBool::new(false))));
+                std::thread::spawn(move || {
+                    let _ = tx.send(match mcp::prepare(&p, &s, &info) {
+                        Ok(dir) => JobMsg::SceneReady(id, dir),
+                        Err(e) => JobMsg::Failed(format!("{e:#}")),
+                    });
+                });
+            }
+        }
+    }
+
+    pub(crate) fn show_editor(&mut self, ctx: &egui::Context, id: u64, dir: PathBuf) {
+        let (Some(l), Some(ed)) = (self.loaded.as_ref(), self.ai.editor.as_ref()) else { return };
+        match ed.open(&l.info.path, id, dir) {
+            Ok(url) => {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+                self.status = "Edytor otwarty w przeglądarce. Zostaw program włączony, bo to on zapisuje film.".into();
+                self.status_error = false;
+            }
+            Err(e) => {
+                self.status = format!("Edytor: {e:#}");
+                self.status_error = true;
+            }
+        }
+    }
+
     pub(crate) fn ytdlp_ready(&mut self) {
         self.ai.has_ytdlp = yt::ytdlp().is_some();
     }
@@ -347,6 +398,8 @@ impl App {
         let clip_range = self.tlv.selected.and_then(|i| self.loaded.as_ref()?.project.clips.get(i).map(|c| (c.src0, c.src1)));
         let (mut seek, mut status, mut remove, mut add) = (None::<f64>, None::<(String, bool)>, None::<u64>, false);
         let mut mark = None;
+        let mut edit = None::<u64>;
+        let busy = self.job.is_some();
         let Some(l) = self.loaded.as_mut() else { return };
         let before = l.project.clone();
         let mut undo = false;
@@ -376,6 +429,7 @@ impl App {
 
             let vinfo = (l.info.width, l.info.height);
             let style = l.project.ai_style.clone();
+            let video = l.info.path.clone();
             for s in &mut l.project.shots {
                 ui.add_space(4.0);
                 let sel = self.ai.selected == Some(s.id);
@@ -442,6 +496,12 @@ impl App {
                                     }
                                 }
                             });
+                            let scene = crate::edytor::scene_dir(&video, s).is_some();
+                            let w = ui.available_width();
+                            let (name, tip) = if scene { ("Edytuj napisy na obrazie", "Otwiera scenę w przeglądarce: popraw słowa, czasy i kolory, a potem zapisz do filmu") } else { ("Zrób scenę ze słów i edytuj", "Tworzy animowane napisy w wybranym stylu, bez AI") };
+                            if ui::primary_button(ui, &self.grad, name, !busy, Vec2::new(w, 34.0)).on_hover_text(tip).clicked() {
+                                edit = Some(s.id);
+                            }
                             if s.clip.is_some() {
                                 undo |= ui::toggle_row(ui, "Pokazuj klip w filmie", &mut s.on);
                                 undo |= ui::toggle_row(ui, "Ukryj napisy we fragmencie", &mut s.hide_captions);
@@ -493,6 +553,9 @@ impl App {
         if undo {
             push_undo(&mut self.undo, &mut self.redo, before);
             self.dirty = true;
+        }
+        if let Some(id) = edit {
+            self.open_editor(ui.ctx(), id);
         }
         if let Some(e) = mark {
             self.mark(e);

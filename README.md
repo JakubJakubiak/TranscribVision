@@ -10,6 +10,7 @@ Napisy do wideo, od zera w Rust. Wczytujesz film, wybierasz język (albo tłumac
 - **Animowane napisy**: Pop, Karaoke, Ramka pod słowem, Słowo po słowie, Tylko kolor. Aktywne słowo jest podświetlane kolorem mówcy, a mówców wykrywa się automatycznie (MFCC + k-średnich). Mówcę można też zmienić ręcznie (bardzo krótkie wtrącenia typu „Nice.” warto sprawdzić).
 - **Montaż jak w CapCut**: oś czasu z miniaturami klatek, falą dźwięku i ścieżką napisów. Klipy przeciąga się myszką (reszta sama się rozsuwa, bez dziur), przycina ciągnięciem krawędzi (z przyciąganiem do granic słów i głowicy), tnie klawiszem `S`, duplikuje `⌘D`, usuwa `Delete`; `⌘Z` / `⇧⌘Z` cofa i ponawia. Napisy idą za klipami, a pauzy wycinają się dalej wewnątrz klipów. Zoom: `⌘` + kółko lub gest, `⇧←/→` skok o sekundę.
 - **Montaż AI** (osobna zakładka): zaznaczasz krótki fragment, opisujesz scenę i oddajesz go AI. Gotowy klip podmienia tylko ten kawałek obrazu (albo nakłada grafikę z zielonego tła), dźwięk i reszta filmu zostają. Style do wyboru: Kinetyczny (domyślny), Czysty, Shorts, Kinowy, Komiks i Własny.
+- **Edytor napisów na obrazie**: gotową scenę otwierasz w przeglądarce, klikasz słowo i je poprawiasz. Zmienisz też czasy i kolory, a „Zapisz do filmu” podmienia klip. Nie potrzeba do tego Node ani ffmpeg.
 - **Pobieranie filmów** z YouTube i innych stron (przez `yt-dlp`), od razu do montażu.
 - **Serwer MCP**: Claude, Codex, Cursor i inne AI widzą fragmenty, oglądają klatki, podłączają klipy i pomagają w zwykłym montażu.
 - **Eksport**: MP4 (H.264 + AAC) z wypalonymi napisami i wyciętymi pauzami, do tego SRT zwykły i SRT z kolorowym słowem.
@@ -83,6 +84,12 @@ claude mcp add --scope user transcribvision -- "/ścieżka/do/TranscribVision.ap
 
 3. Skopiuj polecenie „zrób fragmenty” i wklej je w AI. Zmiany pojawiają się w oknie na żywo, `⌘Z` je cofa.
 
+### Poprawianie napisów w gotowym klipie
+
+Wybierz fragment i kliknij **Edytuj napisy na obrazie**. Gdy fragment nie ma jeszcze sceny, przycisk **Zrób scenę ze słów i edytuj** utworzy ją z szablonu w wybranym stylu, bez AI. Poprzednie klipy zostają na dysku, więc `⌘Z` w programie przywraca starszą wersję. Edytor działa tylko na Twoim komputerze i tylko przy włączonym programie.
+
+Bez okna programu: `transcribvision edytor film.mp4 1` (numer fragmentu).
+
 AI dostaje instrukcję [docs/MONTAZ_AI.md](docs/MONTAZ_AI.md) i działający szablon sceny (`assets/szablon`). Do renderowania szablonu potrzebne są Node 18+, ffmpeg i Playwright. Sam program nadal nie potrzebuje ffmpeg.
 
 Przy włączonym połączeniu z AI projekt zapisuje się sam (`film.napisy.json`), a pliki fragmentów trafiają do `film.montaz/` obok filmu.
@@ -106,6 +113,7 @@ Pobieranie bez okna: `transcribvision pobierz <adres> [katalog]`. Pobieraj tylko
 | `montaz.rs` | zakładka Montaż AI, wymiana zmian z AI na żywo |
 | `shots.rs` | podmiana fragmentu klipem, nakładka z zielonego tła |
 | `styles.rs` | style montażu AI |
+| `edytor.rs` + `assets/edytor.html` | edytor sceny w przeglądarce, kodowanie klipu |
 | `mcp.rs` | serwer MCP (stdio) |
 | `link.rs` | wspólny plik projektu okna i MCP |
 | `yt.rs` | pobieranie przez yt-dlp, łączenie obrazu z dźwiękiem |
