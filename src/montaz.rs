@@ -38,6 +38,23 @@ pub struct AiView {
     active: link::Active,
     checked: Instant,
     editor: Option<crate::edytor::Server>,
+    scene: Option<SceneEdit>,
+    /// Pokaż wszystkie słowa sceny, nie tylko z zaznaczonego kawałka.
+    all_words: bool,
+}
+
+/// Napisy gotowej sceny w prawym panelu (plik `dane.json`).
+struct SceneEdit {
+    dir: PathBuf,
+    mtime: Option<std::time::SystemTime>,
+    data: serde_json::Value,
+    /// Poprzednie wersje do cofania.
+    undo: Vec<serde_json::Value>,
+    active: Option<usize>,
+}
+
+fn data_mtime(dir: &std::path::Path) -> Option<std::time::SystemTime> {
+    dir.join("dane.json").metadata().ok()?.modified().ok()
 }
 
 impl Default for AiView {
@@ -58,6 +75,8 @@ impl Default for AiView {
             active: link::Active::default(),
             checked: Instant::now(),
             editor: None,
+            scene: None,
+            all_words: false,
         }
     }
 }
@@ -166,8 +185,11 @@ impl App {
             self.num_speakers = l.project.speakers.len().max(1);
             self.editing = None;
             self.dirty = true;
-            self.status = "AI zmieniło projekt (⌘Z cofa).".into();
-            self.status_error = false;
+            // Własny zapis napisów też przychodzi tą drogą; jego komunikat zostaje.
+            if !self.status.starts_with("Napisy zapisane") {
+                self.status = "AI zmieniło projekt (⌘Z cofa).".into();
+                self.status_error = false;
+            }
         }
     }
 
@@ -225,7 +247,7 @@ impl App {
     }
 
     /// Otwórz scenę fragmentu w edytorze; gdy jej nie ma, najpierw zrób ją z szablonu.
-    fn open_editor(&mut self, ctx: &egui::Context, id: u64) {
+    pub(crate) fn open_editor(&mut self, ctx: &egui::Context, id: u64) {
         let Some(l) = self.loaded.as_ref() else { return };
         let Some(s) = l.project.shots.iter().find(|s| s.id == id).cloned() else { return };
         // Edytor zapisuje klip do pliku projektu, więc okno musi go śledzić.
@@ -233,16 +255,10 @@ impl App {
             self.ai.link = true;
             self.ai.mtime = None;
         }
-        if self.ai.editor.is_none() {
-            match crate::edytor::Server::start() {
-                Ok(e) => self.ai.editor = Some(e),
-                Err(e) => {
-                    self.status = format!("Edytor: {e:#}");
-                    self.status_error = true;
-                    return;
-                }
-            }
+        if !self.start_editor() {
+            return;
         }
+        let Some(l) = self.loaded.as_ref() else { return };
         match crate::edytor::scene_dir(&l.info.path, &s) {
             Some(dir) => self.show_editor(ctx, id, dir),
             None => {
@@ -258,13 +274,234 @@ impl App {
         }
     }
 
+    fn start_editor(&mut self) -> bool {
+        if self.ai.editor.is_none() {
+            match crate::edytor::Server::start() {
+                Ok(e) => self.ai.editor = Some(e),
+                Err(e) => {
+                    self.status = format!("Edytor: {e:#}");
+                    self.status_error = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Fragment z gotową sceną, którego dotyczy praca: wybrany, a bez wyboru ten pod zaznaczeniem albo głowicą.
+    pub(crate) fn scene_shot(&self) -> Option<&crate::project::Shot> {
+        let l = self.loaded.as_ref()?;
+        let has = |s: &&crate::project::Shot| crate::edytor::scene_dir(&l.info.path, s).is_some();
+        let t = self.ai.mark_in.unwrap_or_else(|| self.tl.out_to_src(l.player.shared.pos()));
+        let sh = &l.project.shots;
+        sh.iter().find(|s| Some(s.id) == self.ai.selected).filter(has).or_else(|| sh.iter().find(|s| t >= s.src0 && t < s.src1 && has(s)))
+    }
+
+    /// Prawy panel: napisy gotowej sceny do poprawienia na miejscu. Zwraca false, gdy nie ma czego pokazać.
+    pub(crate) fn scene_panel(&mut self, ui: &mut egui::Ui) -> bool {
+        let words = self.loaded.as_ref().is_some_and(|l| !l.project.words.is_empty());
+        if self.ai.tab == Tab::Captions && words {
+            return false;
+        }
+        let Some((id, src0, src1, dir)) = self.scene_shot().and_then(|s| Some((s.id, s.src0, s.src1, crate::edytor::scene_dir(&self.loaded.as_ref()?.info.path, s)?))) else { return false };
+        // Wczytaj od nowa, gdy plik zmienił edytor w przeglądarce albo AI.
+        let mt = data_mtime(&dir);
+        if self.ai.scene.as_ref().is_none_or(|e| e.dir != dir || e.mtime != mt) {
+            let undo = self.ai.scene.take().filter(|e| e.dir == dir).map(|e| e.undo).unwrap_or_default();
+            match crate::edytor::read_data(&dir) {
+                Ok(data) => self.ai.scene = Some(SceneEdit { dir: dir.clone(), mtime: mt, data, undo, active: None }),
+                Err(_) => return false,
+            }
+        }
+        let busy = self.job.is_some();
+        let range = self.marked().filter(|(a, b)| *a < src1 && *b > src0);
+        let Some(l) = self.loaded.as_ref() else { return false };
+        let now = self.tl.out_to_src(l.player.shared.pos()) - src0;
+        let playing = l.player.shared.playing.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(e) = self.ai.scene.as_mut() else { return false };
+        let (mut commit, mut save, mut open, mut undo, mut seek) = (false, false, false, false, None::<f64>);
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Napisy na filmie").size(17.0).strong());
+            ui::pill(ui, &format!("fragment {id}"), CARD_HI, MUTED);
+        });
+        ui.label(RichText::new("Popraw słowo i naciśnij Enter. Liczby to początek i koniec (s).").size(11.5).color(MUTED));
+        ui.add_space(4.0);
+        let pending = e.data["do_zapisu"] == true;
+        ui.horizontal(|ui| {
+            save = ui::primary_button(ui, &self.grad, "Zapisz do filmu", pending && !busy, Vec2::new(140.0, 32.0)).on_hover_text("Rysuje scenę z nowymi napisami i wstawia ją do filmu").clicked();
+            undo = ui::ghost_button(ui, "Cofnij", !e.undo.is_empty() && !busy).clicked();
+            open = ui::ghost_button(ui, "Na obrazie…", !busy).on_hover_text("Podgląd na żywo i klikanie słów w przeglądarce").clicked();
+        });
+        if pending {
+            ui.label(RichText::new("Masz zmiany, których nie ma jeszcze w filmie.").size(12.0).color(Color32::from_rgb(251, 191, 36)));
+        }
+        if let Some((a, b)) = range {
+            ui.horizontal(|ui| {
+                let t = if self.ai.all_words { "Pokaż tylko zaznaczone".to_string() } else { format!("Zaznaczone {} – {} · pokaż wszystkie", fmt_time(a), fmt_time(b)) };
+                if ui.link(RichText::new(t).size(12.0)).clicked() {
+                    self.ai.all_words = !self.ai.all_words;
+                }
+            });
+        }
+        ui.add_space(4.0);
+        let range = range.filter(|_| !self.ai.all_words);
+        let dur = src1 - src0;
+        ui.add_enabled_ui(!busy, |ui| {
+            egui::ScrollArea::vertical().id_salt("scena").auto_shrink([false, false]).show(ui, |ui| {
+                let mut active = None;
+                for (i, w) in e.data["slowa"].as_array_mut().into_iter().flatten().enumerate() {
+                    let (Some(mut a), Some(mut b)) = (w["a"].as_f64(), w["b"].as_f64()) else { continue };
+                    if range.is_some_and(|(r0, r1)| src0 + b <= r0 || src0 + a >= r1) {
+                        continue;
+                    }
+                    let on = now >= a && now < b;
+                    let mut t = w["t"].as_str().unwrap_or("").to_string();
+                    let r = ui.push_id(("slowo", i), |ui| {
+                        ui.horizontal(|ui| {
+                            let c = if on { ACCENT2 } else { MUTED };
+                            if ui.add(egui::Button::new(RichText::new(fmt_time(src0 + a)).monospace().size(11.0).color(c)).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE)).on_hover_text("Pokaż w filmie").clicked() {
+                                seek = Some(src0 + (a + b) / 2.0);
+                            }
+                            let width = (ui.available_width() - 128.0).max(80.0);
+                            let f = ui.add(egui::TextEdit::singleline(&mut t).desired_width(width).margin(egui::Margin::symmetric(8, 5)));
+                            if f.gained_focus() && !(now >= a && now < b) {
+                                seek = Some(src0 + (a + b) / 2.0);
+                            }
+                            if f.changed() {
+                                w["t"] = t.clone().into();
+                            }
+                            commit |= f.lost_focus();
+                            let (a0, b0) = (a, b);
+                            for (v, k, lo, hi) in [(&mut a, "a", 0.0, b0 - 0.05), (&mut b, "b", a0 + 0.05, dur)] {
+                                let d = ui.add_sized([56.0, 24.0], egui::DragValue::new(v).speed(0.02).fixed_decimals(2).range(lo..=hi.max(lo)));
+                                if d.changed() {
+                                    w[k] = ((*v * 1000.0).round() / 1000.0).into();
+                                }
+                                commit |= d.drag_stopped() || d.lost_focus();
+                            }
+                        });
+                    });
+                    if on {
+                        active = Some(i);
+                        if playing && e.active != Some(i) {
+                            r.response.scroll_to_me(Some(egui::Align::Center));
+                        }
+                    }
+                }
+                e.active = active;
+                let rest = e.data["teksty"].as_array_mut().into_iter().flatten().enumerate().filter(|(_, x)| range.is_none_or(|(a, b)| x["czas"].as_f64().is_some_and(|c| src0 + c >= a && src0 + c < b)));
+                for (n, (i, x)) in rest.enumerate() {
+                    if n == 0 {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Inne napisy").strong());
+                    }
+                    ui.push_id(("tekst", i), |ui| {
+                        ui.label(RichText::new(x["opis"].as_str().unwrap_or("")).size(11.5).color(MUTED));
+                        let mut t = x["t"].as_str().unwrap_or("").to_string();
+                        let f = ui.add(egui::TextEdit::singleline(&mut t).desired_width(ui.available_width()).margin(egui::Margin::symmetric(8, 5)));
+                        if let Some(c) = x["czas"].as_f64().filter(|_| f.gained_focus()) {
+                            seek = Some(src0 + c);
+                        }
+                        if f.changed() {
+                            x["t"] = t.into();
+                        }
+                        commit |= f.lost_focus();
+                    });
+                }
+                ui.add_space(12.0);
+            });
+        });
+        let mut err = None;
+        if undo {
+            if let Some(old) = e.undo.pop() {
+                e.data = old;
+                err = crate::edytor::save_data(&e.dir, e.data.clone()).err();
+                e.mtime = None;
+            }
+        } else if commit || save || open {
+            // Zapis na dysk dopiero po skończonej poprawce; wersja z dysku trafia do cofania.
+            if let Ok(old) = crate::edytor::read_data(&e.dir) {
+                if old["slowa"] != e.data["slowa"] || old["teksty"] != e.data["teksty"] {
+                    err = crate::edytor::save_data(&e.dir, e.data.clone()).err();
+                    if err.is_none() {
+                        e.undo.push(old);
+                        e.mtime = None;
+                    }
+                }
+            }
+        }
+        if let Some(x) = err {
+            self.status = format!("{x:#}");
+            self.status_error = true;
+            return true;
+        }
+        if let Some(t) = seek {
+            if !playing {
+                self.seek_src(t);
+            }
+        }
+        if save {
+            self.save_scene(ui.ctx(), id, dir);
+        } else if open {
+            self.open_editor(ui.ctx(), id);
+        }
+        true
+    }
+
+    /// „Zapisz do filmu” z okna programu: niewidoczna przeglądarka, a gdy jej nie ma, zwykła karta.
+    fn save_scene(&mut self, ctx: &egui::Context, id: u64, dir: PathBuf) {
+        if !self.ai.link {
+            self.ai.link = true;
+            self.ai.mtime = None;
+        }
+        if !self.start_editor() {
+            return;
+        }
+        let (Some(l), Some(ed)) = (self.loaded.as_ref(), self.ai.editor.as_ref()) else { return };
+        let work = ed.open(&l.info.path, id, dir.clone()).and_then(|u| ed.save_job(&u));
+        match work {
+            Ok(work) => {
+                let tx = self.tx.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.job = Some(Job::new("Zapis napisów do filmu", "Wczytywanie sceny", Vec::new(), cancel.clone()));
+                std::thread::spawn(move || {
+                    let ptx = tx.clone();
+                    let r = work(&move |p, s| {
+                        let _ = ptx.send(JobMsg::Progress(p, s.into(), String::new()));
+                    }, &cancel);
+                    let _ = tx.send(match r {
+                        Ok(()) => JobMsg::SceneSaved,
+                        Err(e) => JobMsg::Failed(format!("{e:#}")),
+                    });
+                });
+            }
+            Err(_) => {
+                self.show_editor(ctx, id, dir);
+                if !self.status_error {
+                    self.status = "Kliknij „Zapisz do filmu” w karcie, która się otworzyła w przeglądarce.".into();
+                }
+            }
+        }
+    }
+
     pub(crate) fn show_editor(&mut self, ctx: &egui::Context, id: u64, dir: PathBuf) {
         let (Some(l), Some(ed)) = (self.loaded.as_ref(), self.ai.editor.as_ref()) else { return };
         match ed.open(&l.info.path, id, dir) {
             Ok(url) => {
-                ctx.open_url(egui::OpenUrl::new_tab(url));
-                self.status = "Edytor otwarty w przeglądarce. Zostaw program włączony, bo to on zapisuje film.".into();
-                self.status_error = false;
+                // Adres zawsze trafia też do schowka: można go wkleić, gdy przeglądarka się nie pokaże.
+                ctx.copy_text(url.clone());
+                match crate::edytor::open_browser(&url) {
+                    Ok(()) => {
+                        self.status = "Edytor otwarty w przeglądarce (adres jest też w schowku). Zostaw program włączony, bo to on zapisuje film.".into();
+                        self.status_error = false;
+                    }
+                    Err(e) => {
+                        self.status = format!("Nie udało się otworzyć przeglądarki ({e:#}). Adres edytora jest w schowku, wklej go w przeglądarce.");
+                        self.status_error = true;
+                    }
+                }
             }
             Err(e) => {
                 self.status = format!("Edytor: {e:#}");
@@ -447,8 +684,21 @@ impl App {
                         });
                         if !sel {
                             let d = if s.desc.trim().is_empty() { "bez opisu" } else { s.desc.trim() };
-                            ui.add(egui::Label::new(RichText::new(d).color(MUTED).size(12.0)).truncate());
-                        } else {
+                            if ui.add(egui::Label::new(RichText::new(d).color(MUTED).size(12.0)).truncate().sense(egui::Sense::click())).on_hover_text("Rozwiń").clicked() {
+                                self.ai.selected = Some(s.id);
+                            }
+                        }
+                        // Edycja napisów widoczna zawsze, także na zwiniętym fragmencie.
+                        let scene = crate::edytor::scene_dir(&video, s).is_some();
+                        if scene || sel {
+                            let w = ui.available_width();
+                            let (name, tip) = if scene { ("Edytuj napisy na obrazie", "Otwiera scenę w przeglądarce: popraw słowa, czasy i kolory, a potem zapisz do filmu") } else { ("Zrób scenę ze słów i edytuj", "Tworzy animowane napisy w wybranym stylu, bez AI") };
+                            if ui::primary_button(ui, &self.grad, name, !busy, Vec2::new(w, 34.0)).on_hover_text(tip).clicked() {
+                                edit = Some(s.id);
+                            }
+                            ui.add_space(4.0);
+                        }
+                        if sel {
                             ui.add(egui::TextEdit::multiline(&mut s.desc).id_salt("opis").desired_rows(3).desired_width(ui.available_width()).margin(egui::Margin::symmetric(8, 6)));
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Styl").color(MUTED).size(12.5));
@@ -496,12 +746,6 @@ impl App {
                                     }
                                 }
                             });
-                            let scene = crate::edytor::scene_dir(&video, s).is_some();
-                            let w = ui.available_width();
-                            let (name, tip) = if scene { ("Edytuj napisy na obrazie", "Otwiera scenę w przeglądarce: popraw słowa, czasy i kolory, a potem zapisz do filmu") } else { ("Zrób scenę ze słów i edytuj", "Tworzy animowane napisy w wybranym stylu, bez AI") };
-                            if ui::primary_button(ui, &self.grad, name, !busy, Vec2::new(w, 34.0)).on_hover_text(tip).clicked() {
-                                edit = Some(s.id);
-                            }
                             if s.clip.is_some() {
                                 undo |= ui::toggle_row(ui, "Pokazuj klip w filmie", &mut s.on);
                                 undo |= ui::toggle_row(ui, "Ukryj napisy we fragmencie", &mut s.hide_captions);

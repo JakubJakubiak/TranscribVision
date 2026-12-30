@@ -86,7 +86,9 @@ claude mcp add --scope user transcribvision -- "/ścieżka/do/TranscribVision.ap
 
 ### Poprawianie napisów w gotowym klipie
 
-Wybierz fragment i kliknij **Edytuj napisy na obrazie**. Gdy fragment nie ma jeszcze sceny, przycisk **Zrób scenę ze słów i edytuj** utworzy ją z szablonu w wybranym stylu, bez AI. Poprzednie klipy zostają na dysku, więc `⌘Z` w programie przywraca starszą wersję. Edytor działa tylko na Twoim komputerze i tylko przy włączonym programie.
+W zakładce **Montaż AI** napisy gotowej sceny są w prawym panelu. Popraw słowo, naciśnij Enter i kliknij **Zapisz do filmu**; po zaznaczeniu kawałka (`I`, `O`) widać tylko jego słowa. Zapis w tle korzysta z Chrome, Edge, Brave albo Chromium, a bez nich otwiera zwykłą kartę przeglądarki.
+
+Podgląd na żywo i klikanie słów na filmie otwiera **Edytuj napisy na obrazie**. Gdy fragment nie ma jeszcze sceny, przycisk **Zrób scenę ze słów i edytuj** utworzy ją z szablonu w wybranym stylu, bez AI. Poprzednie klipy zostają na dysku, więc `⌘Z` w programie przywraca starszą wersję. Edytor działa tylko na Twoim komputerze i tylko przy włączonym programie.
 
 Bez okna programu: `transcribvision edytor film.mp4 1` (numer fragmentu).
 
@@ -113,7 +115,7 @@ Pobieranie bez okna: `transcribvision pobierz <adres> [katalog]`. Pobieraj tylko
 | `montaz.rs` | zakładka Montaż AI, wymiana zmian z AI na żywo |
 | `shots.rs` | podmiana fragmentu klipem, nakładka z zielonego tła |
 | `styles.rs` | style montażu AI |
-| `edytor.rs` + `assets/edytor.html` | edytor sceny w przeglądarce, kodowanie klipu |
+| `edytor.rs` + `assets/edytor.html` | edytor sceny w przeglądarce, zapis sceny w tle, kodowanie klipu |
 | `mcp.rs` | serwer MCP (stdio) |
 | `link.rs` | wspólny plik projektu okna i MCP |
 | `yt.rs` | pobieranie przez yt-dlp, łączenie obrazu z dźwiękiem |

@@ -52,6 +52,8 @@ pub(crate) enum JobMsg {
     YtdlpReady,
     /// Scena fragmentu gotowa do edycji.
     SceneReady(u64, PathBuf),
+    /// Poprawione napisy sceny są już w filmie.
+    SceneSaved,
     Failed(String),
 }
 
@@ -485,6 +487,10 @@ impl App {
                     self.job = None;
                     self.show_editor(ctx, id, dir);
                 }
+                JobMsg::SceneSaved => {
+                    self.job = None;
+                    self.set_status("Napisy zapisane w filmie. Plik MP4 zrobisz przez „Eksportuj wideo”.", false);
+                }
                 JobMsg::YtdlpReady => {
                     self.job = None;
                     self.ytdlp_ready();
@@ -533,7 +539,9 @@ impl App {
                 ui.add_space(14.0);
                 let has = self.loaded.as_ref().is_some_and(|l| !l.project.words.is_empty());
                 let busy = self.job.is_some();
-                if ui::primary_button(ui, &self.grad, "Eksportuj wideo", has && !busy, Vec2::new(150.0, 34.0)).clicked() {
+                // Eksport nie wymaga transkrypcji: film może mieć tylko cięcia albo klipy AI.
+                let video = self.loaded.as_ref().is_some_and(|l| l.info.has_video);
+                if ui::primary_button(ui, &self.grad, "Eksportuj wideo", video && !busy, Vec2::new(150.0, 34.0)).clicked() {
                     self.start_export();
                 }
                 if ui::ghost_button(ui, "SRT", has).on_hover_text("Zapisz napisy SRT (zwykłe i z kolorowym słowem)").clicked() {
@@ -817,6 +825,9 @@ impl App {
     // ───────────── Prawy panel: transkrypcja ─────────────
 
     fn transcript_panel(&mut self, ui: &mut egui::Ui) {
+        if self.scene_panel(ui) {
+            return;
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Transkrypcja").size(17.0).strong());
@@ -1011,6 +1022,18 @@ impl App {
         if resp.clicked() {
             l.player.toggle();
         }
+        // Skrót na obrazie, gdy w tym miejscu filmu jest gotowa scena.
+        let src = self.tl.out_to_src(l.player.shared.pos());
+        let scene = self.scene_shot().filter(|s| src >= s.src0 && src < s.src1).map(|s| s.id);
+        let mut edit = None;
+        if let Some(id) = scene {
+            let size = Vec2::new(150.0, 32.0);
+            let r = Rect::from_min_size(rect.right_top() + Vec2::new(-size.x - 12.0, 12.0), size);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+            if ui::primary_button(&mut child, &self.grad, "Edytuj napisy", self.job.is_none(), size).on_hover_text("Popraw słowa tej sceny w przeglądarce").clicked() {
+                edit = Some(id);
+            }
+        }
 
         // Pływający pasek odtwarzania.
         let sh = l.player.shared.clone();
@@ -1045,6 +1068,9 @@ impl App {
                 }
             }
         });
+        if let Some(id) = edit {
+            self.open_editor(ctx, id);
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {

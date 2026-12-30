@@ -35,6 +35,15 @@ struct Session {
     shot: u64,
     dir: PathBuf,
     render: Mutex<Option<Render>>,
+    progress: Mutex<Progress>,
+}
+
+/// Postęp zapisu dla okna programu.
+#[derive(Clone, Default)]
+struct Progress {
+    done: usize,
+    total: usize,
+    result: Option<Result<(), String>>,
 }
 
 type Sessions = Arc<Mutex<HashMap<String, Arc<Session>>>>;
@@ -75,12 +84,102 @@ impl Server {
             Some((k, _)) => k.clone(),
             None => {
                 let k = random_key();
-                m.insert(k.clone(), Arc::new(Session { video: video.into(), shot, dir, render: Mutex::new(None) }));
+                m.insert(k.clone(), Arc::new(Session { video: video.into(), shot, dir, render: Mutex::new(None), progress: Default::default() }));
                 k
             }
         };
         Ok(format!("http://127.0.0.1:{}/{key}/", self.port))
     }
+}
+
+impl Server {
+    /// Zapisz scenę do filmu bez pokazywania przeglądarki: niewidoczny Chrome rysuje, program koduje.
+    /// Zwraca gotową do uruchomienia w wątku pracę.
+    pub fn save_job(&self, url: &str) -> Result<impl FnOnce(&dyn Fn(f32, &str), &std::sync::atomic::AtomicBool) -> Result<()> + Send + 'static + use<>> {
+        let key = url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        let ses = self.sessions.lock().ok().and_then(|m| m.get(key).cloned()).context("edytor")?;
+        let browser = find_browser().context("nie ma przeglądarki Chrome, Edge, Brave ani Chromium")?;
+        let url = format!("{url}#zapisz");
+        Ok(move |report: &dyn Fn(f32, &str), cancel: &std::sync::atomic::AtomicBool| {
+            use std::process::{Command, Stdio};
+            if let Ok(mut p) = ses.progress.lock() {
+                *p = Progress::default();
+            }
+            let prof = std::env::temp_dir().join(format!("transcribvision-{}", random_key()));
+            let mut c = Command::new(&browser);
+            c.args(["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--window-size=1280,800"]);
+            #[cfg(target_os = "linux")]
+            c.arg("--no-sandbox");
+            c.arg(format!("--user-data-dir={}", prof.display())).arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let mut child = c.spawn().with_context(|| browser.display().to_string())?;
+            report(0.0, "Wczytywanie sceny");
+            let (mut last, mut moved) = (0, std::time::Instant::now());
+            let r = loop {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let p = ses.progress.lock().map(|p| p.clone()).unwrap_or_default();
+                if let Some(r) = p.result {
+                    break r.map_err(|e| anyhow!(e));
+                }
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break Err(anyhow!("przerwano, film zostaje bez zmian"));
+                }
+                if p.done != last {
+                    (last, moved) = (p.done, std::time::Instant::now());
+                    report(p.done as f32 / p.total.max(1) as f32 * 0.99, "Rysowanie i kodowanie");
+                } else if moved.elapsed().as_secs() > 60 {
+                    break Err(anyhow!("scena przestała odpowiadać"));
+                } else if child.try_wait().ok().flatten().is_some() {
+                    break Err(anyhow!("przeglądarka zamknęła się przed końcem"));
+                }
+            };
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(old) = ses.render.lock().ok().and_then(|mut r| r.take()) {
+                abandon(old);
+            }
+            let _ = std::fs::remove_dir_all(prof);
+            r
+        })
+    }
+}
+
+fn find_browser() -> Option<PathBuf> {
+    let mut c: Vec<PathBuf> = Vec::new();
+    if cfg!(target_os = "macos") {
+        for n in ["Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"] {
+            for root in [Some(PathBuf::from("/Applications")), dirs::home_dir().map(|h| h.join("Applications"))].into_iter().flatten() {
+                c.push(root.join(format!("{n}.app/Contents/MacOS/{n}")));
+            }
+        }
+    } else if cfg!(windows) {
+        for v in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(r) = std::env::var_os(v).map(PathBuf::from) {
+                c.push(r.join("Google/Chrome/Application/chrome.exe"));
+                c.push(r.join("Microsoft/Edge/Application/msedge.exe"));
+                c.push(r.join("BraveSoftware/Brave-Browser/Application/brave.exe"));
+            }
+        }
+    } else {
+        c.extend(["google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"].iter().filter_map(|n| crate::yt::find_tool(n)));
+    }
+    c.into_iter().find(|p| p.is_file())
+}
+
+/// Otwórz adres w domyślnej przeglądarce (eframe bez cechy `links` tego nie robi i nie zgłasza błędu).
+pub fn open_browser(url: &str) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut c = if cfg!(target_os = "macos") {
+        Command::new("/usr/bin/open")
+    } else if cfg!(windows) {
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        Command::new("xdg-open")
+    };
+    let mut child = c.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// 128 bitów z losowych ziaren, które std bierze od systemu.
@@ -256,6 +355,9 @@ fn post(ses: &Session, action: &str, rq: &Request) -> Result<Value> {
                 std::fs::rename(&part, &o2)?;
                 Ok(())
             });
+            if let Ok(mut p) = ses.progress.lock() {
+                *p = Progress { done: 0, total, result: None };
+            }
             *cur = Some(Render { w, h, next: 0, total, tx, thread, out });
             Ok(json!({"klatki": total, "szer": w, "wys": h}))
         }
@@ -266,6 +368,9 @@ fn post(ses: &Session, action: &str, rq: &Request) -> Result<Value> {
                 bail!("zła klatka {n}");
             }
             r.next += 1;
+            if let Ok(mut p) = ses.progress.lock() {
+                p.done = r.next;
+            }
             if r.tx.send(rq.body.clone()).is_err() {
                 let r = cur.take().context("render")?;
                 drop(r.tx);
@@ -288,7 +393,18 @@ fn post(ses: &Session, action: &str, rq: &Request) -> Result<Value> {
                 s.status = ShotStatus::Ready;
                 Ok(())
             })?;
+            mark_rendered(&ses.dir)?;
+            if let Ok(mut p) = ses.progress.lock() {
+                p.result = Some(Ok(()));
+            }
             Ok(json!({"plik": r.out}))
+        }
+        // Strona zgłasza, że zapis się nie udał.
+        "blad" => {
+            if let Ok(mut p) = ses.progress.lock() {
+                p.result = Some(Err(String::from_utf8_lossy(&rq.body).chars().take(300).collect()));
+            }
+            Ok(json!({}))
         }
         "render/stop" => {
             if let Some(r) = cur.take() {
@@ -333,8 +449,22 @@ pub fn save_data(dir: &Path, mut v: Value) -> Result<()> {
         }
     }
     v["edytowane"] = json!(true);
+    // Scena różni się od klipu w filmie, dopóki nie zostanie zapisana do filmu.
+    if v != old {
+        v["do_zapisu"] = json!(true);
+    }
+    write_data(dir, &v)
+}
+
+pub fn mark_rendered(dir: &Path) -> Result<()> {
+    let mut v = read_data(dir)?;
+    v["do_zapisu"] = json!(false);
+    write_data(dir, &v)
+}
+
+fn write_data(dir: &Path, v: &Value) -> Result<()> {
     let tmp = dir.join("dane.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
     std::fs::rename(tmp, dir.join("dane.json"))?;
     Ok(())
 }

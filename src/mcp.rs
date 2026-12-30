@@ -321,6 +321,9 @@ impl Server {
                     }
                     Ok(s.clone())
                 })?;
+                if let Some(d) = path.parent().filter(|d| d.join("dane.json").is_file()) {
+                    let _ = crate::edytor::mark_rendered(d);
+                }
                 let mut msg = format!("Klip podłączony do fragmentu {id}. Sprawdź wynik: get_frames {{\"id\": {id}, \"source\": \"result\"}}.");
                 let want = s.src1 - s.src0;
                 if (ci.duration - want).abs() > 0.1 {
