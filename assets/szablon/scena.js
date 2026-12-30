@@ -87,6 +87,8 @@ window.slowoPod = (x, y, t) => {
   const px = a * Math.cos(r) - b * Math.sin(r), py = a * Math.sin(r) + b * Math.cos(r) + q.h / 2;
   return q.sl.find(s => Math.abs(px - s.x) < s.w * .55 && py > s.y - s.f && py < s.y + s.f * .3)?.nr ?? -1;
 };
+// Można wywołać init() ponownie z nowymi danymi (szybki podgląd podczas pisania).
+window.odNowa = true;
 window.init = async d => {
   D = d; ZD = []; IMG = []; d.slowa.forEach((s, i) => s.nr = i); W = cv.width = d.szer; H = cv.height = d.wys; U = Math.min(W, H); [K, P, J, A] = d.styl.kolory;
   for (const s of d.grafiki) { const im = new Image(); im.src = s; await im.decode(); IMG.push(im); }

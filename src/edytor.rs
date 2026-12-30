@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -36,6 +36,98 @@ struct Session {
     dir: PathBuf,
     render: Mutex<Option<Render>>,
     progress: Mutex<Progress>,
+    live: Mutex<LiveState>,
+    live_wake: Condvar,
+}
+
+/// Podgląd na żywo: okno podaje dane i czas, niewidoczna przeglądarka oddaje klatkę.
+#[derive(Default)]
+struct LiveState {
+    /// Numer zamówienia (dane albo czas) i numer samych danych.
+    v: u64,
+    dv: u64,
+    t: f64,
+    data: Value,
+    frame: Option<LiveFrame>,
+    error: Option<String>,
+    ctx: Option<eframe::egui::Context>,
+}
+
+pub struct LiveFrame {
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// Uruchomiony podgląd; znika razem z tą wartością.
+pub struct Live {
+    ses: Arc<Session>,
+    child: std::process::Child,
+    prof: PathBuf,
+}
+
+impl Live {
+    /// Zamów klatkę: nowe dane (gdy się zmieniły) i czas od początku fragmentu.
+    pub fn show(&self, data: &Value, t: f64) {
+        if let Ok(mut l) = self.ses.live.lock() {
+            let changed = l.data != *data;
+            if !changed && (l.t - t).abs() < 1e-3 && l.v > 0 {
+                return;
+            }
+            if changed {
+                l.data = data.clone();
+                l.dv += 1;
+            }
+            l.t = t;
+            l.v += 1;
+            self.ses.live_wake.notify_all();
+        }
+    }
+
+    pub fn take(&self) -> (Option<LiveFrame>, Option<String>) {
+        self.ses.live.lock().map(|mut l| (l.frame.take(), l.error.clone())).unwrap_or_default()
+    }
+
+    pub fn alive(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_none()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.prof);
+    }
+}
+
+/// Niewidoczna przeglądarka z własnym, tymczasowym profilem.
+fn headless(url: &str) -> Result<(std::process::Child, PathBuf)> {
+    use std::process::{Command, Stdio};
+    let browser = find_browser().context("nie ma przeglądarki Chrome, Edge, Brave ani Chromium")?;
+    let prof = std::env::temp_dir().join(format!("transcribvision-{}", random_key()));
+    let mut c = Command::new(&browser);
+    c.args(["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--window-size=1280,800"]);
+    #[cfg(target_os = "linux")]
+    c.arg("--no-sandbox");
+    let child = c.arg(format!("--user-data-dir={}", prof.display())).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().with_context(|| browser.display().to_string())?;
+    // Gdy program zniknie bez sprzątania (np. ⌘Q albo awaria), strażnik zamknie przeglądarkę.
+    #[cfg(unix)]
+    {
+        let w = Command::new("/bin/sh")
+            .args(["-c", "while kill -0 \"$1\" 2>/dev/null && kill -0 \"$2\" 2>/dev/null; do sleep 2; done; kill \"$2\" 2>/dev/null; sleep 1; rm -rf \"$3\"", "tv"])
+            .arg(std::process::id().to_string())
+            .arg(child.id().to_string())
+            .arg(&prof)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut w) = w {
+            std::thread::spawn(move || w.wait());
+        }
+    }
+    Ok((child, prof))
 }
 
 /// Postęp zapisu dla okna programu.
@@ -84,7 +176,7 @@ impl Server {
             Some((k, _)) => k.clone(),
             None => {
                 let k = random_key();
-                m.insert(k.clone(), Arc::new(Session { video: video.into(), shot, dir, render: Mutex::new(None), progress: Default::default() }));
+                m.insert(k.clone(), Arc::new(Session { video: video.into(), shot, dir, render: Mutex::new(None), progress: Default::default(), live: Default::default(), live_wake: Condvar::new() }));
                 k
             }
         };
@@ -93,25 +185,32 @@ impl Server {
 }
 
 impl Server {
+    fn session(&self, url: &str) -> Result<Arc<Session>> {
+        let key = url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        self.sessions.lock().ok().and_then(|m| m.get(key).cloned()).context("edytor")
+    }
+
+    pub fn live(&self, url: &str, ctx: eframe::egui::Context) -> Result<Live> {
+        let ses = self.session(url)?;
+        if let Ok(mut l) = ses.live.lock() {
+            // Numery rosną dalej, żeby stara karta nie pomyliła zamówień.
+            *l = LiveState { v: l.v, dv: l.dv, ctx: Some(ctx), ..Default::default() };
+        }
+        let (child, prof) = headless(&format!("{url}#podglad"))?;
+        Ok(Live { ses, child, prof })
+    }
+
     /// Zapisz scenę do filmu bez pokazywania przeglądarki: niewidoczny Chrome rysuje, program koduje.
     /// Zwraca gotową do uruchomienia w wątku pracę.
     pub fn save_job(&self, url: &str) -> Result<impl FnOnce(&dyn Fn(f32, &str), &std::sync::atomic::AtomicBool) -> Result<()> + Send + 'static + use<>> {
-        let key = url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-        let ses = self.sessions.lock().ok().and_then(|m| m.get(key).cloned()).context("edytor")?;
-        let browser = find_browser().context("nie ma przeglądarki Chrome, Edge, Brave ani Chromium")?;
+        let ses = self.session(url)?;
+        find_browser().context("nie ma przeglądarki Chrome, Edge, Brave ani Chromium")?;
         let url = format!("{url}#zapisz");
         Ok(move |report: &dyn Fn(f32, &str), cancel: &std::sync::atomic::AtomicBool| {
-            use std::process::{Command, Stdio};
             if let Ok(mut p) = ses.progress.lock() {
                 *p = Progress::default();
             }
-            let prof = std::env::temp_dir().join(format!("transcribvision-{}", random_key()));
-            let mut c = Command::new(&browser);
-            c.args(["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--window-size=1280,800"]);
-            #[cfg(target_os = "linux")]
-            c.arg("--no-sandbox");
-            c.arg(format!("--user-data-dir={}", prof.display())).arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            let mut child = c.spawn().with_context(|| browser.display().to_string())?;
+            let (mut child, prof) = headless(&url)?;
             report(0.0, "Wczytywanie sceny");
             let (mut last, mut moved) = (0, std::time::Instant::now());
             let r = loop {
@@ -318,6 +417,39 @@ fn file(c: &TcpStream, dir: &Path, rel: &str, range: Option<&str>) -> Result<()>
 }
 
 fn post(ses: &Session, action: &str, rq: &Request) -> Result<Value> {
+    // Podgląd nie może czekać na zapis, więc obsługa jest przed blokadą renderu.
+    match action {
+        "live/czekaj" => {
+            let q: Value = serde_json::from_slice(&rq.body)?;
+            let l = ses.live.lock().map_err(|_| anyhow!("podgląd"))?;
+            let (l, _) = ses.live_wake.wait_timeout_while(l, std::time::Duration::from_secs(10), |l| q["v"] == l.v).map_err(|_| anyhow!("podgląd"))?;
+            let data = if q["dv"] == l.dv { Value::Null } else { l.data.clone() };
+            return Ok(json!({"v": l.v, "dv": l.dv, "t": l.t, "dane": data}));
+        }
+        "live/klatka" => {
+            let n: Vec<usize> = rq.query.split(',').filter_map(|x| x.parse().ok()).collect();
+            let [w, h] = n[..] else { bail!("wymiary") };
+            if w == 0 || h == 0 || rq.body.len() != w * h * 4 {
+                bail!("wymiary");
+            }
+            let mut l = ses.live.lock().map_err(|_| anyhow!("podgląd"))?;
+            l.frame = Some(LiveFrame { w, h, rgba: rq.body.clone() });
+            l.error = None;
+            if let Some(c) = &l.ctx {
+                c.request_repaint();
+            }
+            return Ok(json!({}));
+        }
+        "live/blad" => {
+            let mut l = ses.live.lock().map_err(|_| anyhow!("podgląd"))?;
+            l.error = Some(String::from_utf8_lossy(&rq.body).chars().take(300).collect());
+            if let Some(c) = &l.ctx {
+                c.request_repaint();
+            }
+            return Ok(json!({}));
+        }
+        _ => {}
+    }
     let mut cur = ses.render.lock().map_err(|_| anyhow!("render"))?;
     match action {
         "dane" => {

@@ -86,7 +86,7 @@ claude mcp add --scope user transcribvision -- "/ścieżka/do/TranscribVision.ap
 
 ### Poprawianie napisów w gotowym klipie
 
-W zakładce **Montaż AI** napisy gotowej sceny są w prawym panelu. Popraw słowo, naciśnij Enter i kliknij **Zapisz do filmu**; po zaznaczeniu kawałka (`I`, `O`) widać tylko jego słowa. Zapis w tle korzysta z Chrome, Edge, Brave albo Chromium, a bez nich otwiera zwykłą kartę przeglądarki.
+W zakładce **Montaż AI** napisy gotowej sceny są w prawym panelu. Podczas pisania obraz obok od razu pokazuje nowy układ. Popraw słowo, naciśnij Enter i kliknij **Zapisz do filmu**; po zaznaczeniu kawałka (`I`, `O`) widać tylko jego słowa. Zapis w tle korzysta z Chrome, Edge, Brave albo Chromium, a bez nich otwiera zwykłą kartę przeglądarki.
 
 Podgląd na żywo i klikanie słów na filmie otwiera **Edytuj napisy na obrazie**. Gdy fragment nie ma jeszcze sceny, przycisk **Zrób scenę ze słów i edytuj** utworzy ją z szablonu w wybranym stylu, bez AI. Poprzednie klipy zostają na dysku, więc `⌘Z` w programie przywraca starszą wersję. Edytor działa tylko na Twoim komputerze i tylko przy włączonym programie.
 

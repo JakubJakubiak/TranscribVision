@@ -41,6 +41,21 @@ pub struct AiView {
     scene: Option<SceneEdit>,
     /// Pokaż wszystkie słowa sceny, nie tylko z zaznaczonego kawałka.
     all_words: bool,
+    live: Option<LiveView>,
+    /// Podglądu nie da się uruchomić (np. brak Chrome): nie próbuj w kółko.
+    live_off: bool,
+}
+
+/// Podgląd zmienionych napisów w oknie, zanim trafią do filmu.
+struct LiveView {
+    dir: PathBuf,
+    src: crate::edytor::Live,
+    tex: Option<egui::TextureHandle>,
+    overlay: bool,
+    /// Zakres fragmentu w filmie.
+    range: (f64, f64),
+    show: bool,
+    used: Instant,
 }
 
 /// Napisy gotowej sceny w prawym panelu (plik `dane.json`).
@@ -51,11 +66,29 @@ struct SceneEdit {
     /// Poprzednie wersje do cofania.
     undo: Vec<serde_json::Value>,
     active: Option<usize>,
+    /// Zmiany w trakcie pisania, jeszcze nie na dysku.
+    typing: bool,
 }
 
 /// Szerokości kolumn listy napisów: czas i pola początku i końca.
 const TIME_W: f32 = 64.0;
 const NUM_W: f32 = 54.0;
+
+/// Klatka podglądu. W nakładce zielone tło zamienia się w przezroczystość.
+fn live_image(f: &crate::edytor::LiveFrame, overlay: bool) -> egui::ColorImage {
+    let px = f
+        .rgba
+        .chunks_exact(4)
+        .map(|p| {
+            if !overlay {
+                return Color32::from_rgb(p[0], p[1], p[2]);
+            }
+            let key = p[1].saturating_sub(p[0].max(p[2]));
+            Color32::from_rgba_premultiplied(p[0], p[1] - key, p[2], 255 - key)
+        })
+        .collect();
+    egui::ColorImage::new([f.w, f.h], px)
+}
 
 fn data_mtime(dir: &std::path::Path) -> Option<std::time::SystemTime> {
     dir.join("dane.json").metadata().ok()?.modified().ok()
@@ -81,6 +114,8 @@ impl Default for AiView {
             editor: None,
             scene: None,
             all_words: false,
+            live: None,
+            live_off: false,
         }
     }
 }
@@ -307,13 +342,16 @@ impl App {
         if self.ai.tab == Tab::Captions && words {
             return false;
         }
+        if let Some(v) = self.ai.live.as_mut() {
+            v.show = false;
+        }
         let Some((id, src0, src1, dir)) = self.scene_shot().and_then(|s| Some((s.id, s.src0, s.src1, crate::edytor::scene_dir(&self.loaded.as_ref()?.info.path, s)?))) else { return false };
         // Wczytaj od nowa, gdy plik zmienił edytor w przeglądarce albo AI.
         let mt = data_mtime(&dir);
         if self.ai.scene.as_ref().is_none_or(|e| e.dir != dir || e.mtime != mt) {
             let undo = self.ai.scene.take().filter(|e| e.dir == dir).map(|e| e.undo).unwrap_or_default();
             match crate::edytor::read_data(&dir) {
-                Ok(data) => self.ai.scene = Some(SceneEdit { dir: dir.clone(), mtime: mt, data, undo, active: None }),
+                Ok(data) => self.ai.scene = Some(SceneEdit { dir: dir.clone(), mtime: mt, data, undo, active: None, typing: false }),
                 Err(_) => return false,
             }
         }
@@ -324,6 +362,7 @@ impl App {
         let playing = l.player.shared.playing.load(std::sync::atomic::Ordering::Relaxed);
         let Some(e) = self.ai.scene.as_mut() else { return false };
         let (mut commit, mut save, mut open, mut undo, mut seek) = (false, false, false, false, None::<f64>);
+        let mut focus = false;
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -381,11 +420,13 @@ impl App {
                     }
                     let text_end = row_w - 2.0 * (NUM_W + 4.0);
                     let f = put(ui, "tekst", cell(TIME_W + 4.0, text_end), &mut |ui| ui.add(egui::TextEdit::singleline(&mut t).margin(egui::Margin::symmetric(8, 5))));
+                    focus |= f.gained_focus();
                     if f.gained_focus() && !(now >= a && now < b) {
                         seek = Some(src0 + (a + b) / 2.0);
                     }
                     if f.changed() {
                         w["t"] = t.clone().into();
+                        e.typing = true;
                     }
                     commit |= f.lost_focus();
                     let (a0, b0) = (a, b);
@@ -394,6 +435,7 @@ impl App {
                         let d = put(ui, k, cell(x, x + NUM_W), &mut |ui| ui.add(egui::DragValue::new(&mut *v).speed(0.02).fixed_decimals(2).range(lo..=hi.max(lo))));
                         if d.changed() {
                             w[k] = ((*v * 1000.0).round() / 1000.0).into();
+                            e.typing = true;
                         }
                         commit |= d.drag_stopped() || d.lost_focus();
                     }
@@ -420,6 +462,7 @@ impl App {
                         }
                         if f.changed() {
                             x["t"] = t.into();
+                            e.typing = true;
                         }
                         commit |= f.lost_focus();
                     });
@@ -443,9 +486,13 @@ impl App {
                         e.undo.push(old);
                         e.mtime = None;
                     }
+                } else {
+                    e.typing = false;
                 }
             }
         }
+        let (live_on, live_data) = (pending || e.typing, (pending || e.typing || focus).then(|| e.data.clone()));
+        self.update_live(ui.ctx(), id, &dir, (src0, src1), live_data, live_on);
         if let Some(x) = err {
             self.status = format!("{x:#}");
             self.status_error = true;
@@ -462,6 +509,55 @@ impl App {
             self.open_editor(ui.ctx(), id);
         }
         true
+    }
+
+    /// Uruchom i zasilaj podgląd na żywo. `data` = None, gdy nic się nie zmienia.
+    fn update_live(&mut self, ctx: &egui::Context, id: u64, dir: &std::path::Path, range: (f64, f64), data: Option<serde_json::Value>, on: bool) {
+        if self.ai.live.as_mut().is_some_and(|v| v.dir != dir || !v.src.alive() || v.used.elapsed() > Duration::from_secs(120)) {
+            self.ai.live = None;
+        }
+        let Some(data) = data else { return };
+        if self.ai.live.is_none() {
+            if self.ai.live_off || !self.start_editor() {
+                return;
+            }
+            let (Some(l), Some(ed)) = (self.loaded.as_ref(), self.ai.editor.as_ref()) else { return };
+            let overlay = l.project.shots.iter().any(|s| s.id == id && s.mode == ShotMode::Overlay);
+            match ed.open(&l.info.path, id, dir.into()).and_then(|u| ed.live(&u, ctx.clone())) {
+                Ok(src) => self.ai.live = Some(LiveView { dir: dir.into(), src, tex: None, overlay, range, show: false, used: Instant::now() }),
+                Err(e) => {
+                    self.ai.live_off = true;
+                    self.status = format!("Podgląd na żywo w oknie nie działa: {e:#}. Użyj przycisku „Na obrazie…”.");
+                    self.status_error = true;
+                    return;
+                }
+            }
+        }
+        let (Some(l), Some(v)) = (self.loaded.as_ref(), self.ai.live.as_mut()) else { return };
+        let t = self.tl.out_to_src(l.player.shared.pos()) - range.0;
+        (v.used, v.range) = (Instant::now(), range);
+        if t >= 0.0 && t < range.1 - range.0 {
+            v.src.show(&data, t);
+        }
+        let (frame, err) = v.src.take();
+        if let Some(f) = frame {
+            let img = live_image(&f, v.overlay);
+            match v.tex.as_mut() {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => v.tex = Some(ctx.load_texture("podglad", img, egui::TextureOptions::LINEAR)),
+            }
+        }
+        if let Some(e) = err {
+            self.status = e;
+            self.status_error = true;
+        }
+        v.show = on;
+    }
+
+    /// Tekstura podglądu do narysowania na filmie w chwili `src`.
+    pub(crate) fn live_picture(&self, src: f64) -> Option<egui::TextureId> {
+        let v = self.ai.live.as_ref().filter(|v| v.show && src >= v.range.0 && src < v.range.1)?;
+        Some(v.tex.as_ref()?.id())
     }
 
     /// „Zapisz do filmu” z okna programu: niewidoczna przeglądarka, a gdy jej nie ma, zwykła karta.

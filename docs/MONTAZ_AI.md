@@ -65,6 +65,7 @@ Użytkownik może sam poprawić napisy w edytorze (przycisk „Edytuj napisy na 
 - Wszystkie słowa bierz z `dane.slowa` (`t` tekst, `a` początek, `b` koniec), a inne napisy z `dane.teksty` (`opis`, `t`, opcjonalnie `czas`, od którego je widać). Nie wpisuj tekstu na stałe w kod.
 - `window.slowoPod(x, y, t)` zwraca numer słowa pod kursorem albo -1. Dzięki temu działa klikanie na obrazie.
 - Gdy układ zależy od liczby słów, ustaw w `dane.json` `"stala_liczba": true`. Gdy kolory są wpisane w scenę, ustaw `"stale_kolory": true`.
+- Gdy `init(dane)` można wywołać ponownie z nowymi danymi (najpierw czyści swój stan), ustaw `window.odNowa = true`. Podgląd podczas pisania jest wtedy natychmiastowy; bez tego scena wczytuje się za każdym razem od nowa.
 - Puste słowo ma zniknąć, a nie zepsuć układ.
 
 Małą zmianę tekstu lub czasu zrób przez `edit_clip_text`, wyrenderuj scenę pod nową nazwą i podłącz. Poprawki użytkownika mają znacznik `edytowane` i `prepare_fragment` ich nie nadpisuje.

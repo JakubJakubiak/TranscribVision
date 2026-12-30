@@ -301,7 +301,8 @@ impl App {
         let Some((w, h)) = self.preview.lock().ok().and_then(|d| d.frame.as_ref().map(|f| (f.w, f.h))) else { return };
         let t = l.player.shared.pos();
         let idx = self.pages.partition_point(|p| p.start <= t).checked_sub(1).filter(|&i| t < self.pages[i].end);
-        let key = (idx.unwrap_or(usize::MAX), (t * 120.0) as i64, self.style_ver);
+        let live = self.live_picture(self.tl.out_to_src(t)).is_some();
+        let key = (idx.unwrap_or(usize::MAX), (t * 120.0) as i64, self.style_ver * 2 + live as u64);
         if self.overlay_key == Some(key) {
             return;
         }
@@ -311,7 +312,9 @@ impl App {
             }
         }
         self.overlay_key = Some(key);
-        let hidden = crate::shots::hides_captions(&l.project, self.tl.out_to_src(t));
+        let src = self.tl.out_to_src(t);
+        // W podglądzie na żywo słowa pokazuje sama scena.
+        let hidden = crate::shots::hides_captions(&l.project, src) || self.live_picture(src).is_some();
         let ov = idx.filter(|_| !hidden).and_then(|i| r.render(&l.project, &self.pages[i], t, w, h));
         if let Ok(mut d) = self.preview.lock() {
             d.set_overlay(w, h, ov.as_ref());
@@ -1013,6 +1016,13 @@ impl App {
         let resp = ui.allocate_rect(rect, Sense::click());
         if l.info.has_video {
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, PreviewCallback { data: self.preview.clone() }));
+            // Zmienione, jeszcze niezapisane napisy sceny: podgląd na żywo zamiast starego obrazu.
+            if let Some(tex) = self.live_picture(self.tl.out_to_src(l.player.shared.pos())) {
+                ui.painter().image(tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                let r = Rect::from_min_size(rect.left_top() + Vec2::new(12.0, 12.0), Vec2::new(190.0, 26.0));
+                ui.painter().rect_filled(r, 13.0, Color32::from_black_alpha(190));
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "Podgląd, niezapisane w filmie", egui::FontId::proportional(12.0), Color32::from_rgb(251, 191, 36));
+            }
             // Zaokrąglone rogi: maska w kolorze tła.
             ui.painter().rect_stroke(rect.expand(8.0), 24.0, Stroke::new(16.0, BG), egui::StrokeKind::Middle);
         } else {
