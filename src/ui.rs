@@ -106,6 +106,8 @@ pub fn install(ctx: &egui::Context) -> TextureHandle {
         s.spacing.item_spacing = Vec2::new(8.0, 8.0);
         s.spacing.button_padding = Vec2::new(12.0, 6.0);
         s.spacing.interact_size.y = 28.0;
+        // Krawędzie paneli łatwiej złapać (domyślnie 5 px).
+        s.interaction.resize_grab_radius_side = 8.0;
         s.spacing.slider_width = 150.0;
         s.spacing.slider_rail_height = 4.0;
         s.spacing.combo_width = 160.0;

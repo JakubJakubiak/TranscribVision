@@ -1242,8 +1242,8 @@ impl eframe::App for App {
         if self.loaded.is_some() {
             egui::Panel::bottom("timeline").resizable(true).default_size(250.0).min_size(190.0).frame(frame(BG, egui::Margin::symmetric(14, 4))).show(ui, |ui| self.timeline_panel(ui));
         }
-        egui::Panel::left("left").resizable(true).default_size(340.0).min_size(300.0).frame(frame(BG, egui::Margin { left: 14, right: 6, top: 4, bottom: 4 })).show(ui, |ui| self.left_panel(ui));
-        egui::Panel::right("words").resizable(true).default_size(380.0).min_size(280.0).frame(frame(BG, egui::Margin { left: 6, right: 14, top: 4, bottom: 4 })).show(ui, |ui| self.transcript_panel(ui));
+        egui::Panel::left("left").resizable(true).default_size(340.0).min_size(300.0).frame(frame(BG, egui::Margin { left: 14, right: 14, top: 4, bottom: 4 })).show(ui, |ui| self.left_panel(ui));
+        egui::Panel::right("words").resizable(true).default_size(380.0).min_size(280.0).frame(frame(BG, egui::Margin { left: 12, right: 14, top: 4, bottom: 4 })).show(ui, |ui| self.transcript_panel(ui));
         egui::CentralPanel::default().frame(frame(BG, egui::Margin::same(6))).show(ui, |ui| self.center(ui, &ctx));
 
         self.update_overlay();

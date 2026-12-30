@@ -53,6 +53,10 @@ struct SceneEdit {
     active: Option<usize>,
 }
 
+/// Szerokości kolumn listy napisów: czas i pola początku i końca.
+const TIME_W: f32 = 64.0;
+const NUM_W: f32 = 54.0;
+
 fn data_mtime(dir: &std::path::Path) -> Option<std::time::SystemTime> {
     dir.join("dane.json").metadata().ok()?.modified().ok()
 }
@@ -329,7 +333,7 @@ impl App {
         ui.label(RichText::new("Popraw słowo i naciśnij Enter. Liczby to początek i koniec (s).").size(11.5).color(MUTED));
         ui.add_space(4.0);
         let pending = e.data["do_zapisu"] == true;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             save = ui::primary_button(ui, &self.grad, "Zapisz do filmu", pending && !busy, Vec2::new(140.0, 32.0)).on_hover_text("Rysuje scenę z nowymi napisami i wstawia ją do filmu").clicked();
             undo = ui::ghost_button(ui, "Cofnij", !e.undo.is_empty() && !busy).clicked();
             open = ui::ghost_button(ui, "Na obrazie…", !busy).on_hover_text("Podgląd na żywo i klikanie słów w przeglądarce").clicked();
@@ -350,6 +354,8 @@ impl App {
         let dur = src1 - src0;
         ui.add_enabled_ui(!busy, |ui| {
             egui::ScrollArea::vertical().id_salt("scena").auto_shrink([false, false]).show(ui, |ui| {
+                // Szerokość liczona raz, z miejscem na pasek przewijania.
+                let row_w = (ui.available_width() - 10.0).max(200.0);
                 let mut active = None;
                 for (i, w) in e.data["slowa"].as_array_mut().into_iter().flatten().enumerate() {
                     let (Some(mut a), Some(mut b)) = (w["a"].as_f64(), w["b"].as_f64()) else { continue };
@@ -358,35 +364,43 @@ impl App {
                     }
                     let on = now >= a && now < b;
                     let mut t = w["t"].as_str().unwrap_or("").to_string();
-                    let r = ui.push_id(("slowo", i), |ui| {
-                        ui.horizontal(|ui| {
-                            let c = if on { ACCENT2 } else { MUTED };
-                            if ui.add(egui::Button::new(RichText::new(fmt_time(src0 + a)).monospace().size(11.0).color(c)).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE)).on_hover_text("Pokaż w filmie").clicked() {
-                                seek = Some(src0 + (a + b) / 2.0);
-                            }
-                            let width = (ui.available_width() - 128.0).max(80.0);
-                            let f = ui.add(egui::TextEdit::singleline(&mut t).desired_width(width).margin(egui::Margin::symmetric(8, 5)));
-                            if f.gained_focus() && !(now >= a && now < b) {
-                                seek = Some(src0 + (a + b) / 2.0);
-                            }
-                            if f.changed() {
-                                w["t"] = t.clone().into();
-                            }
-                            commit |= f.lost_focus();
-                            let (a0, b0) = (a, b);
-                            for (v, k, lo, hi) in [(&mut a, "a", 0.0, b0 - 0.05), (&mut b, "b", a0 + 0.05, dur)] {
-                                let d = ui.add_sized([56.0, 24.0], egui::DragValue::new(v).speed(0.02).fixed_decimals(2).range(lo..=hi.max(lo)));
-                                if d.changed() {
-                                    w[k] = ((*v * 1000.0).round() / 1000.0).into();
-                                }
-                                commit |= d.drag_stopped() || d.lost_focus();
-                            }
-                        });
-                    });
+                    // Wiersz ma stałą szerokość, a kontrolki stałe miejsca: szersze liczby lub czcionka
+                    // nie mogą rozepchnąć listy (panel rósłby wtedy z klatki na klatkę).
+                    let (row, resp) = ui.allocate_exact_size(Vec2::new(row_w, 30.0), egui::Sense::hover());
+                    let cell = |x0: f32, x1: f32| egui::Rect::from_min_max(egui::pos2(row.left() + x0, row.top() + 1.0), egui::pos2(row.left() + x1, row.bottom() - 1.0));
+                    let put = |ui: &mut egui::Ui, k: &str, rect: egui::Rect, w: &mut dyn FnMut(&mut egui::Ui) -> egui::Response| {
+                        let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("slowo", i, k)).max_rect(rect).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+                        c.shrink_clip_rect(rect.expand(2.0));
+                        c.spacing_mut().button_padding = Vec2::new(2.0, 2.0);
+                        w(&mut c)
+                    };
+                    let c = if on { ACCENT2 } else { MUTED };
+                    let tb = put(ui, "czas", cell(0.0, TIME_W), &mut |ui| ui.add(egui::Button::new(RichText::new(fmt_time(src0 + a)).monospace().size(11.0).color(c)).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE)));
+                    if tb.on_hover_text("Pokaż w filmie").clicked() {
+                        seek = Some(src0 + (a + b) / 2.0);
+                    }
+                    let text_end = row_w - 2.0 * (NUM_W + 4.0);
+                    let f = put(ui, "tekst", cell(TIME_W + 4.0, text_end), &mut |ui| ui.add(egui::TextEdit::singleline(&mut t).margin(egui::Margin::symmetric(8, 5))));
+                    if f.gained_focus() && !(now >= a && now < b) {
+                        seek = Some(src0 + (a + b) / 2.0);
+                    }
+                    if f.changed() {
+                        w["t"] = t.clone().into();
+                    }
+                    commit |= f.lost_focus();
+                    let (a0, b0) = (a, b);
+                    for (n, (v, k, lo, hi)) in [(&mut a, "a", 0.0, b0 - 0.05), (&mut b, "b", a0 + 0.05, dur)].into_iter().enumerate() {
+                        let x = text_end + 4.0 + n as f32 * (NUM_W + 4.0);
+                        let d = put(ui, k, cell(x, x + NUM_W), &mut |ui| ui.add(egui::DragValue::new(&mut *v).speed(0.02).fixed_decimals(2).range(lo..=hi.max(lo))));
+                        if d.changed() {
+                            w[k] = ((*v * 1000.0).round() / 1000.0).into();
+                        }
+                        commit |= d.drag_stopped() || d.lost_focus();
+                    }
                     if on {
                         active = Some(i);
                         if playing && e.active != Some(i) {
-                            r.response.scroll_to_me(Some(egui::Align::Center));
+                            resp.scroll_to_me(Some(egui::Align::Center));
                         }
                     }
                 }
@@ -400,7 +414,7 @@ impl App {
                     ui.push_id(("tekst", i), |ui| {
                         ui.label(RichText::new(x["opis"].as_str().unwrap_or("")).size(11.5).color(MUTED));
                         let mut t = x["t"].as_str().unwrap_or("").to_string();
-                        let f = ui.add(egui::TextEdit::singleline(&mut t).desired_width(ui.available_width()).margin(egui::Margin::symmetric(8, 5)));
+                        let f = ui.add(egui::TextEdit::singleline(&mut t).desired_width(row_w - 16.0).margin(egui::Margin::symmetric(8, 5)));
                         if let Some(c) = x["czas"].as_f64().filter(|_| f.gained_focus()) {
                             seek = Some(src0 + c);
                         }
