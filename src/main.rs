@@ -4,16 +4,22 @@
 mod app;
 mod cutlist;
 mod export;
+mod link;
+mod mcp;
 mod media;
+mod montaz;
 mod player;
 mod preview;
 mod project;
 mod render;
+mod shots;
 mod speakers;
+mod styles;
 mod transcribe;
 mod thumbs;
 mod timeline;
 mod ui;
+mod yt;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +33,20 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         attach_console();
         return cli(&args[1..]);
+    }
+    // Serwer dla Claude i innych AI. Bez podpinania konsoli: stdin i stdout to protokół.
+    if args.first().map(String::as_str) == Some("mcp") {
+        return mcp::serve();
+    }
+    // `transcribvision pobierz <adres> [katalog]`
+    if args.first().map(String::as_str) == Some("pobierz") {
+        #[cfg(windows)]
+        attach_console();
+        let dir = args.get(2).map(PathBuf::from).unwrap_or_else(yt::default_dir);
+        let p = yt::download(args.get(1).context("podaj adres filmu")?, &dir, 1080, &|p, s| eprint!("\r\x1b[2K{:3.0}%  {s}", p * 100.0), &AtomicBool::new(false))?;
+        eprintln!();
+        println!("{}", p.display());
+        return Ok(());
     }
     if args.first().map(String::as_str) == Some("gpus") {
         #[cfg(windows)]

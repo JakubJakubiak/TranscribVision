@@ -27,6 +27,7 @@ pub const SYSTEM_FONTS: &[(&str, &str)] = &[
     ("Arial Rounded", "/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf"),
     ("Verdana Bold", "/System/Library/Fonts/Supplemental/Verdana Bold.ttf"),
     ("Trebuchet Bold", "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf"),
+    ("DejaVu Sans Bold", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
 ];
 
 /// Wycinek RGBA (premultiplied, f32 0..1) położony w kadrze w (x, y).

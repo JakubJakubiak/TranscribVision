@@ -29,6 +29,7 @@ pub fn rgb(c: [u8; 4]) -> Color32 {
 /// Czcionki (San Francisco z systemu + zapasowa z symbolami) i styl.
 pub fn install(ctx: &egui::Context) -> TextureHandle {
     let mut fonts = egui::FontDefinitions::default();
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_variables, unused_mut))]
     let mut add = |name: &str, path: &str, fam: egui::FontFamily, first: bool| {
         if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));

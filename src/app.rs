@@ -47,6 +47,9 @@ pub(crate) enum JobMsg {
     Words(Vec<Word>, usize, String),
     Downloaded(String),
     Exported(PathBuf),
+    /// Pobrany film do otwarcia.
+    VideoReady(PathBuf),
+    YtdlpReady,
     Failed(String),
 }
 
@@ -71,7 +74,7 @@ pub(crate) struct Job {
 }
 
 impl Job {
-    fn new(title: impl Into<String>, stage: impl Into<String>, steps: Vec<&'static str>, cancel: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(title: impl Into<String>, stage: impl Into<String>, steps: Vec<&'static str>, cancel: Arc<AtomicBool>) -> Self {
         let now = std::time::Instant::now();
         Job { title: title.into(), progress: 0.0, stage: stage.into(), detail: String::new(), cancel, started: now, stage_started: now, steps, done: Vec::new(), last_rise: now, stage_p0: 0.0, rate: 0.0, max_jump: 0.0 }
     }
@@ -169,6 +172,8 @@ pub struct App {
     pub(crate) tlv: crate::timeline::TimelineView,
     pub(crate) undo: Vec<Project>,
     pub(crate) redo: Vec<Project>,
+    /// Zakładka „Montaż AI”.
+    pub(crate) ai: crate::montaz::AiView,
 }
 
 impl App {
@@ -208,6 +213,7 @@ impl App {
             tlv: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            ai: Default::default(),
         }
     }
 
@@ -245,6 +251,9 @@ impl App {
                 self.redo.clear();
                 self.dirty = true;
                 self.overlay_key = None;
+                self.editing = None;
+                (self.ai.mark_in, self.ai.mark_out, self.ai.selected) = (None, None, None);
+                self.mark_synced();
             }
             Err(e) => self.set_status(format!("Nie udało się otworzyć: {e}"), true),
         }
@@ -262,6 +271,7 @@ impl App {
             let tl = l.project.timeline_with(l.info.duration, self.preview_cuts);
             self.pages = l.project.pages(&tl);
             l.player.set_timeline(tl.clone());
+            l.player.set_shots(crate::shots::active(&l.project));
             self.tl = tl;
             self.dirty = false;
             self.style_ver += 1;
@@ -297,7 +307,8 @@ impl App {
             }
         }
         self.overlay_key = Some(key);
-        let ov = idx.and_then(|i| r.render(&l.project, &self.pages[i], t, w, h));
+        let hidden = crate::shots::hides_captions(&l.project, self.tl.out_to_src(t));
+        let ov = idx.filter(|_| !hidden).and_then(|i| r.render(&l.project, &self.pages[i], t, w, h));
         if let Ok(mut d) = self.preview.lock() {
             d.set_overlay(w, h, ov.as_ref());
         }
@@ -420,7 +431,11 @@ impl App {
 
     fn save(&mut self) {
         let Some(l) = self.loaded.as_ref() else { return };
-        match l.project.save() {
+        let r = crate::link::locked(|| l.project.save());
+        if r.is_ok() {
+            self.mark_synced();
+        }
+        match r {
             Ok(p) => self.set_status(format!("Zapisano projekt {}", file_name(&p)), false),
             Err(e) => self.set_status(format!("Błąd zapisu: {e}"), true),
         }
@@ -445,7 +460,9 @@ impl App {
                             sp[i] = s;
                         }
                         l.project.speakers = sp;
-                        let _ = l.project.save();
+                        if !self.ai.link {
+                            let _ = l.project.save();
+                        }
                         self.dirty = true;
                         self.set_status(format!("Gotowe: {nw} słów {info}. Kliknij słowo, aby przejść; prawy przycisk — opcje."), false);
                     }
@@ -458,6 +475,15 @@ impl App {
                     self.job = None;
                     self.set_status(format!("Zapisano {}", p.display()), false);
                 }
+                JobMsg::VideoReady(p) => {
+                    self.job = None;
+                    self.pending_open = Some(p);
+                }
+                JobMsg::YtdlpReady => {
+                    self.job = None;
+                    self.ytdlp_ready();
+                    self.set_status("yt-dlp pobrany. Możesz pobierać filmy.", false);
+                }
                 JobMsg::Failed(e) => {
                     self.job = None;
                     self.set_status(format!("Błąd: {e}"), true);
@@ -466,7 +492,7 @@ impl App {
         }
     }
 
-    fn seek_src(&self, src: f64) {
+    pub(crate) fn seek_src(&self, src: f64) {
         if let Some(l) = self.loaded.as_ref() {
             l.player.shared.set_pos(self.tl.src_to_out_nearest(src));
         }
@@ -549,6 +575,10 @@ impl App {
     // ───────────── Lewy panel: kroki ─────────────
 
     fn left_panel(&mut self, ui: &mut egui::Ui) {
+        self.tabs(ui);
+        if self.ai.tab == crate::montaz::Tab::Ai {
+            return self.ai_panel(ui);
+        }
         let busy = self.job.is_some();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
@@ -1135,11 +1165,11 @@ fn empty_hint(ui: &mut egui::Ui, title: &str, text: &str) {
     });
 }
 
-fn file_name(p: &Path) -> String {
+pub(crate) fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn fmt_time(t: f64) -> String {
+pub(crate) fn fmt_time(t: f64) -> String {
     let t = t.max(0.0);
     format!("{:02}:{:05.2}", (t / 60.0) as u32, t % 60.0)
 }
@@ -1155,6 +1185,7 @@ impl eframe::App for App {
             self.open(&p, &ctx);
         }
         self.poll_jobs();
+        self.sync_link(&ctx);
         self.refresh();
 
         let (space, cmd_o, cmd_s) = ctx.input_mut(|i| (i.key_pressed(egui::Key::Space), i.consume_key(egui::Modifiers::COMMAND, egui::Key::O), i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)));

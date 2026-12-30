@@ -1,0 +1,559 @@
+//! Zakładka „Montaż AI”: pobieranie filmu, wybór stylu, fragmenty z opisem sceny
+//! i połączenie z AI przez MCP.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText, Vec2};
+
+use crate::app::{App, Job, JobMsg, fmt_time, push_undo};
+use crate::project::{Project, ShotMode, ShotStatus};
+use crate::ui::{self, ACCENT2, CARD_HI, DANGER, GOOD, MUTED, TEXT};
+use crate::{link, mcp, media, shots, styles, yt};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Captions,
+    Ai,
+}
+
+pub struct AiView {
+    pub tab: Tab,
+    url: String,
+    height: u32,
+    dir: PathBuf,
+    has_ytdlp: bool,
+    /// Zaznaczany zakres w czasie źródła.
+    pub mark_in: Option<f64>,
+    pub mark_out: Option<f64>,
+    desc: String,
+    pub selected: Option<u64>,
+    /// Wspólny plik projektu z AI: automatyczny zapis i wczytywanie zmian.
+    pub link: bool,
+    /// Ostatni stan zgodny z plikiem i czas zmiany pliku.
+    synced: Vec<u8>,
+    mtime: Option<std::time::SystemTime>,
+    active: link::Active,
+    checked: Instant,
+}
+
+impl Default for AiView {
+    fn default() -> Self {
+        AiView {
+            tab: Tab::Captions,
+            url: String::new(),
+            height: 1080,
+            dir: yt::default_dir(),
+            has_ytdlp: yt::ytdlp().is_some(),
+            mark_in: None,
+            mark_out: None,
+            desc: String::new(),
+            selected: None,
+            link: true,
+            synced: Vec::new(),
+            mtime: None,
+            active: link::Active::default(),
+            checked: Instant::now(),
+        }
+    }
+}
+
+pub fn status_look(s: ShotStatus) -> (&'static str, Color32) {
+    match s {
+        ShotStatus::Todo => ("do zrobienia", MUTED),
+        ShotStatus::InProgress => ("AI pracuje", Color32::from_rgb(251, 191, 36)),
+        ShotStatus::Ready => ("gotowe", GOOD),
+        ShotStatus::NeedsFix => ("do poprawy", DANGER),
+    }
+}
+
+fn modified(p: &Project) -> Option<std::time::SystemTime> {
+    Project::sidecar(&p.video).metadata().ok()?.modified().ok()
+}
+
+/// Połącz zmiany z okna i od AI. Gdy obie strony coś zmieniły, każde pole bierze wersję
+/// tej strony, która je ruszyła; przy zmianie z obu stron wygrywa okno, a fragmenty — AI.
+fn merge(base: &[u8], mine: &Project, theirs: &Project) -> Option<Project> {
+    let b: serde_json::Value = serde_json::from_slice(base).ok()?;
+    let mut m = serde_json::to_value(mine).ok()?;
+    let t = serde_json::to_value(theirs).ok()?;
+    for (k, tv) in t.as_object()? {
+        let changed_by_them = b.get(k) != Some(tv);
+        let changed_by_me = b.get(k) != m.get(k);
+        if changed_by_them && (!changed_by_me || k == "shots") {
+            m[k] = tv.clone();
+        }
+    }
+    serde_json::from_value(m).ok()
+}
+
+impl App {
+    /// Po otwarciu albo ręcznym zapisie: stan w pamięci = stan pliku.
+    pub(crate) fn mark_synced(&mut self) {
+        if let Some(l) = self.loaded.as_ref() {
+            self.ai.synced = link::snapshot(&l.project);
+            self.ai.mtime = modified(&l.project);
+        }
+    }
+
+    /// Wymiana zmian z serwerem MCP przez plik projektu (najwyżej co 0,5 s).
+    pub(crate) fn sync_link(&mut self, ctx: &egui::Context) {
+        if !self.ai.link {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(600));
+        if self.ai.checked.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.ai.checked = Instant::now();
+        if self.job.is_none() {
+            if let Some(p) = link::take_open_request() {
+                self.pending_open = Some(p);
+                return;
+            }
+        }
+        let Some(l) = self.loaded.as_mut() else { return };
+        let act = link::Active { video: l.info.path.clone(), playhead: (self.tl.out_to_src(l.player.shared.pos()) * 100.0).round() / 100.0, shot: self.ai.selected };
+        if act != self.ai.active && link::set_active(&act).is_ok() {
+            self.ai.active = act;
+        }
+        // Podmieniony na dysku klip odświeża podgląd.
+        l.player.set_shots(shots::active(&l.project));
+
+        let cur = link::snapshot(&l.project);
+        let disk = modified(&l.project);
+        let (mine, theirs) = (cur != self.ai.synced, disk.is_some() && disk != self.ai.mtime);
+        if !mine && !theirs {
+            return;
+        }
+        let base = std::mem::take(&mut self.ai.synced);
+        let r = link::locked(|| {
+            let mut external = None;
+            if modified(&l.project) != self.ai.mtime {
+                let d = link::read(&l.info.path)?;
+                if link::snapshot(&d) != base {
+                    external = Some(d);
+                }
+            }
+            let changed = external.is_some();
+            if let Some(d) = external {
+                let new = if mine { merge(&base, &l.project, &d).unwrap_or(d) } else { d };
+                push_undo(&mut self.undo, &mut self.redo, std::mem::replace(&mut l.project, new));
+            }
+            if mine {
+                l.project.save()?;
+            }
+            Ok(changed)
+        });
+        let changed = match r {
+            Ok(c) => c,
+            Err(e) => {
+                // Ponów dopiero po następnej zmianie, żeby nie zasypywać błędem.
+                self.ai.synced = cur;
+                self.ai.mtime = disk;
+                self.status = format!("Połączenie z AI: {e:#}");
+                self.status_error = true;
+                return;
+            }
+        };
+        self.ai.synced = link::snapshot(&l.project);
+        self.ai.mtime = modified(&l.project);
+        if changed {
+            self.num_speakers = l.project.speakers.len().max(1);
+            self.editing = None;
+            self.dirty = true;
+            self.status = "AI zmieniło projekt (⌘Z cofa).".into();
+            self.status_error = false;
+        }
+    }
+
+    pub(crate) fn mark(&mut self, end: bool) {
+        let Some(l) = self.loaded.as_ref() else { return };
+        let t = self.tl.out_to_src(l.player.shared.pos());
+        if end { self.ai.mark_out = Some(t) } else { self.ai.mark_in = Some(t) }
+        self.ai.tab = Tab::Ai;
+    }
+
+    /// Zaznaczony zakres (początek < koniec).
+    pub(crate) fn marked(&self) -> Option<(f64, f64)> {
+        let (a, b) = (self.ai.mark_in?, self.ai.mark_out?);
+        Some((a.min(b), a.max(b)))
+    }
+
+    fn start_video_download(&mut self) {
+        let url = match yt::check_url(&self.ai.url) {
+            Ok(u) => u.to_string(),
+            Err(e) => {
+                self.status = e.to_string();
+                self.status_error = true;
+                return;
+            }
+        };
+        let (dir, h, tx) = (self.ai.dir.clone(), self.ai.height, self.tx.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = Some(Job::new("Pobieranie filmu", "Szukanie filmu", Vec::new(), cancel.clone()));
+        std::thread::spawn(move || {
+            let ptx = tx.clone();
+            let r = yt::download(&url, &dir, h, &move |p, s| {
+                let _ = ptx.send(JobMsg::Progress(p, s.into(), String::new()));
+            }, &cancel);
+            let _ = tx.send(match r {
+                Ok(p) => JobMsg::VideoReady(p),
+                Err(e) => JobMsg::Failed(format!("{e:#}")),
+            });
+        });
+    }
+
+    fn start_ytdlp_install(&mut self) {
+        let tx = self.tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = Some(Job::new("Pobieranie yt-dlp", "github.com", Vec::new(), cancel.clone()));
+        std::thread::spawn(move || {
+            let ptx = tx.clone();
+            let r = yt::install(&move |p| {
+                let _ = ptx.send(JobMsg::Progress(p, "Pobieranie".into(), String::new()));
+            }, &cancel);
+            let _ = tx.send(match r {
+                Ok(_) => JobMsg::YtdlpReady,
+                Err(e) => JobMsg::Failed(format!("{e:#}")),
+            });
+        });
+    }
+
+    pub(crate) fn ytdlp_ready(&mut self) {
+        self.ai.has_ytdlp = yt::ytdlp().is_some();
+    }
+
+    /// Przełącznik zakładek nad lewym panelem.
+    pub(crate) fn tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 8.0) / 2.0;
+            let todo = self.loaded.as_ref().map_or(0, |l| l.project.shots.len());
+            let sub = if todo == 0 { "fragmenty i style".to_string() } else { format!("fragmenty: {todo}") };
+            for (t, name, sub) in [(Tab::Captions, "Napisy", "transkrypcja, pauzy"), (Tab::Ai, "Montaż AI", sub.as_str())] {
+                if ui::tile(ui, &self.grad, name, sub, self.ai.tab == t, Vec2::new(w, 44.0)).clicked() {
+                    self.ai.tab = t;
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    pub(crate) fn ai_panel(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().id_salt("ai").auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(4.0);
+            if self.loaded.is_some() {
+                self.card_shots(ui);
+                ui.add_space(10.0);
+                self.card_style(ui);
+                ui.add_space(10.0);
+                self.card_link(ui);
+                ui.add_space(10.0);
+                self.card_download(ui);
+            } else {
+                self.card_download(ui);
+                ui.add_space(10.0);
+                self.card_link(ui);
+            }
+            ui.add_space(12.0);
+        });
+    }
+
+    fn card_download(&mut self, ui: &mut egui::Ui) {
+        let busy = self.job.is_some();
+        let (mut go, mut inst) = (false, false);
+        ui::card(ui, |ui| {
+            ui::card_header(ui, &self.grad, "↓", "Pobierz film", "YouTube i inne strony");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.ai.url).hint_text("https://www.youtube.com/watch?v=…").desired_width(ui.available_width()).margin(egui::Margin::symmetric(8, 6)));
+            go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Do").color(MUTED).size(12.5));
+                egui::ComboBox::from_id_salt("ythd").width(80.0).selected_text(format!("{}p", self.ai.height)).show_ui(ui, |ui| {
+                    for h in [2160, 1440, 1080, 720, 480] {
+                        ui.selectable_value(&mut self.ai.height, h, format!("{h}p"));
+                    }
+                });
+                if ui::ghost_button(ui, "Folder…", true).on_hover_text(self.ai.dir.display().to_string()).clicked() {
+                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                        self.ai.dir = d;
+                    }
+                }
+            });
+            if self.ai.has_ytdlp {
+                let w = ui.available_width();
+                go |= ui::primary_button(ui, &self.grad, "Pobierz i otwórz", !busy && !self.ai.url.trim().is_empty(), Vec2::new(w, 36.0)).clicked();
+            } else {
+                go = false;
+                ui.label(RichText::new("Potrzebny jest darmowy program yt-dlp. Pobiorę go z oficjalnej strony na GitHubie.").color(MUTED).size(11.5));
+                inst = ui::ghost_button(ui, "↓  Pobierz yt-dlp", !busy).clicked();
+            }
+            ui.label(RichText::new("Pobieraj tylko filmy, do których masz prawa.").color(MUTED).size(11.0));
+        });
+        if go && !busy && !self.ai.url.trim().is_empty() {
+            self.start_video_download();
+        }
+        if inst {
+            self.start_ytdlp_install();
+        }
+    }
+
+    fn card_style(&mut self, ui: &mut egui::Ui) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let before = l.project.clone();
+        ui::card(ui, |ui| {
+            ui::card_header(ui, &self.grad, "2", "Styl montażu", "AI trzyma się tych zasad i kolorów");
+            let st = &mut l.project.ai_style;
+            let tw = (ui.available_width() - 8.0) / 2.0;
+            for row in styles::PRESETS.chunks(2) {
+                ui.horizontal(|ui| {
+                    for p in row {
+                        let r = ui::tile(ui, &self.grad, p.name, p.sub, st.id == p.id, Vec2::new(tw, 46.0));
+                        // Próbka kolorów w rogu kafelka.
+                        for (i, c) in p.colors.iter().enumerate() {
+                            let c0 = r.rect.right_top() + Vec2::new(-44.0 + 10.0 * i as f32, 16.0);
+                            ui.painter().circle(c0, 4.0, ui::rgb(*c), egui::Stroke::new(1.0, Color32::from_white_alpha(50)));
+                        }
+                        let r = if p.rules.is_empty() { r } else { r.on_hover_text(p.rules) };
+                        if r.clicked() && st.id != p.id {
+                            *st = styles::AiStyle { custom: std::mem::take(&mut st.custom), ..styles::AiStyle::of(p.id) };
+                        }
+                    }
+                });
+            }
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                for (i, n) in ["Tło", "Główny", "Jasny", "Dodatek"].into_iter().enumerate() {
+                    ui.vertical(|ui| {
+                        ui.color_edit_button_srgba_unmultiplied(&mut st.colors[i]);
+                        ui.label(RichText::new(n).size(11.0).color(MUTED));
+                    });
+                }
+                if st.colors != styles::preset(&st.id).colors && ui::ghost_button(ui, "Przywróć", true).clicked() {
+                    st.colors = styles::preset(&st.id).colors;
+                }
+            });
+            let hint = if st.id == styles::CUSTOM { "Opisz swój styl: kolory, kroje, ruch, przejścia…" } else { "Dodatkowe zasady (opcjonalnie)" };
+            ui.add(egui::TextEdit::multiline(&mut st.custom).id_salt("aistyl").hint_text(hint).desired_rows(if st.id == styles::CUSTOM { 4 } else { 1 }).desired_width(ui.available_width()).margin(egui::Margin::symmetric(8, 6)));
+        });
+        if l.project.ai_style.id != before.ai_style.id {
+            push_undo(&mut self.undo, &mut self.redo, before);
+        }
+    }
+
+    fn card_shots(&mut self, ui: &mut egui::Ui) {
+        let marked = self.marked();
+        let clip_range = self.tlv.selected.and_then(|i| self.loaded.as_ref()?.project.clips.get(i).map(|c| (c.src0, c.src1)));
+        let (mut seek, mut status, mut remove, mut add) = (None::<f64>, None::<(String, bool)>, None::<u64>, false);
+        let mut mark = None;
+        let Some(l) = self.loaded.as_mut() else { return };
+        let before = l.project.clone();
+        let mut undo = false;
+        ui::card(ui, |ui| {
+            ui::card_header(ui, &self.grad, "1", "Fragmenty", "Zaznacz kawałek i opisz scenę");
+            ui.horizontal(|ui| {
+                let lab = |n: &str, t: Option<f64>| format!("{n}  {}", t.map_or("—".into(), fmt_time));
+                if ui::ghost_button(ui, &lab("Początek", self.ai.mark_in), true).on_hover_text("Ustaw w miejscu głowicy  I").clicked() {
+                    mark = Some(false);
+                }
+                if ui::ghost_button(ui, &lab("Koniec", self.ai.mark_out), true).on_hover_text("Ustaw w miejscu głowicy  O").clicked() {
+                    mark = Some(true);
+                }
+            });
+            if let Some((a, b)) = clip_range {
+                if ui::ghost_button(ui, "Weź zaznaczony klip z osi czasu", true).clicked() {
+                    (self.ai.mark_in, self.ai.mark_out) = (Some(a), Some(b));
+                }
+            }
+            ui.add(egui::TextEdit::multiline(&mut self.ai.desc).id_salt("nowyopis").hint_text("Opis sceny, np. „stajenka z gwiazdą, postać macha z prawej, słowa wskakują w rytm”").desired_rows(3).desired_width(ui.available_width()).margin(egui::Margin::symmetric(8, 6)));
+            let w = ui.available_width();
+            let label = marked.map_or("Dodaj fragment".into(), |(a, b)| format!("Dodaj fragment  ·  {:.1} s", b - a));
+            add = ui::primary_button(ui, &self.grad, &label, marked.is_some(), Vec2::new(w, 36.0)).clicked();
+            if marked.is_none() {
+                ui.label(RichText::new("Ustaw głowicę i naciśnij I (początek), potem O (koniec).").color(MUTED).size(11.5));
+            }
+
+            let vinfo = (l.info.width, l.info.height);
+            let style = l.project.ai_style.clone();
+            for s in &mut l.project.shots {
+                ui.add_space(4.0);
+                let sel = self.ai.selected == Some(s.id);
+                let (name, col) = status_look(s.status);
+                egui::Frame::new().fill(CARD_HI).corner_radius(10).inner_margin(egui::Margin::same(10)).stroke(egui::Stroke::new(1.0, if sel { ACCENT2 } else { Color32::TRANSPARENT })).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.push_id(s.id, |ui| {
+                        ui.horizontal(|ui| {
+                            let t = RichText::new(format!("{}.  {} – {}", s.id, fmt_time(s.src0), fmt_time(s.src1))).strong().size(13.0).color(TEXT);
+                            if ui.add(egui::Button::new(t).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE)).on_hover_text("Przejdź do fragmentu").clicked() {
+                                seek = Some(s.src0);
+                                self.ai.selected = if sel { None } else { Some(s.id) };
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui::pill(ui, name, col.gamma_multiply(0.2), col));
+                        });
+                        if !sel {
+                            let d = if s.desc.trim().is_empty() { "bez opisu" } else { s.desc.trim() };
+                            ui.add(egui::Label::new(RichText::new(d).color(MUTED).size(12.0)).truncate());
+                        } else {
+                            ui.add(egui::TextEdit::multiline(&mut s.desc).id_salt("opis").desired_rows(3).desired_width(ui.available_width()).margin(egui::Margin::symmetric(8, 6)));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Styl").color(MUTED).size(12.5));
+                                let cur = s.style.as_deref().map_or("jak w projekcie", |i| styles::preset(i).name);
+                                egui::ComboBox::from_id_salt("styl").selected_text(cur).show_ui(ui, |ui| {
+                                    undo |= ui.selectable_value(&mut s.style, None, "jak w projekcie").changed();
+                                    for p in styles::PRESETS {
+                                        undo |= ui.selectable_value(&mut s.style, Some(p.id.into()), p.name).changed();
+                                    }
+                                });
+                            });
+                            let mut drop_ref = None;
+                            for (i, r) in s.refs.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Label::new(RichText::new(crate::app::file_name(r)).size(12.0)).truncate());
+                                    if ui.small_button("✕").clicked() {
+                                        drop_ref = Some(i);
+                                    }
+                                });
+                            }
+                            if let Some(i) = drop_ref {
+                                s.refs.remove(i);
+                                undo = true;
+                            }
+                            ui.horizontal(|ui| {
+                                if ui::ghost_button(ui, "+ Grafiki…", true).on_hover_text("Postać, logo, zdjęcia do użycia w scenie").clicked() {
+                                    if let Some(f) = rfd::FileDialog::new().add_filter("Obraz", &["png", "jpg", "jpeg", "webp", "svg"]).pick_files() {
+                                        s.refs.extend(f);
+                                        undo = true;
+                                    }
+                                }
+                                if ui::ghost_button(ui, "Gotowy klip…", true).on_hover_text("Podłącz własny MP4 zamiast obrazu fragmentu").clicked() {
+                                    if let Some(f) = rfd::FileDialog::new().add_filter("Wideo", &["mp4", "mov", "m4v"]).pick_file() {
+                                        match media::probe(&f) {
+                                            Ok(i) if i.has_video => {
+                                                s.clip = Some(f);
+                                                s.status = ShotStatus::Ready;
+                                                undo = true;
+                                                if i.width * vinfo.1 != i.height * vinfo.0 {
+                                                    status = Some(("Klip ma inne proporcje niż film i zostanie przycięty.".into(), false));
+                                                }
+                                            }
+                                            _ => status = Some(("Tego klipu nie da się odczytać (potrzebny MP4/MOV z H.264 lub HEVC).".into(), true)),
+                                        }
+                                    }
+                                }
+                            });
+                            if s.clip.is_some() {
+                                undo |= ui::toggle_row(ui, "Pokazuj klip w filmie", &mut s.on);
+                                undo |= ui::toggle_row(ui, "Ukryj napisy we fragmencie", &mut s.hide_captions);
+                                let mut ov = s.mode == ShotMode::Overlay;
+                                if ui::toggle_row(ui, "Nakładka (usuń zielone tło)", &mut ov) {
+                                    s.mode = if ov { ShotMode::Overlay } else { ShotMode::Replace };
+                                    undo = true;
+                                }
+                                if ui::ghost_button(ui, "Do poprawy", s.status == ShotStatus::Ready).on_hover_text("Zmień opis i oddaj fragment AI jeszcze raz").clicked() {
+                                    s.status = ShotStatus::NeedsFix;
+                                    undo = true;
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                if ui::ghost_button(ui, "Kopiuj polecenie dla AI", true).clicked() {
+                                    ui.ctx().copy_text(mcp::shot_prompt(&l.info.path, s, &style.for_shot(s.style.as_deref())));
+                                    status = Some(("Skopiowano polecenie. Wklej je w Claude lub innym AI połączonym z programem.".into(), false));
+                                }
+                                if ui::ghost_button(ui, "Usuń", true).clicked() {
+                                    remove = Some(s.id);
+                                }
+                            });
+                        }
+                        if !s.note.trim().is_empty() {
+                            ui.label(RichText::new(format!("AI: {}", s.note.trim())).size(12.0).color(Color32::from_rgb(200, 190, 240)));
+                        }
+                    });
+                });
+            }
+        });
+        if add {
+            if let Some((a, b)) = marked {
+                match l.project.add_shot(l.info.duration, a, b, self.ai.desc.trim()) {
+                    Ok(id) => {
+                        self.ai.selected = Some(id);
+                        self.ai.desc.clear();
+                        (self.ai.mark_in, self.ai.mark_out) = (None, None);
+                        undo = true;
+                    }
+                    Err(e) => status = Some((e.to_string(), true)),
+                }
+            }
+        }
+        if let Some(id) = remove {
+            l.project.shots.retain(|s| s.id != id);
+            self.ai.selected = None;
+            undo = true;
+        }
+        if undo {
+            push_undo(&mut self.undo, &mut self.redo, before);
+            self.dirty = true;
+        }
+        if let Some(e) = mark {
+            self.mark(e);
+        }
+        if let Some(t) = seek {
+            self.seek_src(t);
+        }
+        if let Some((s, e)) = status {
+            self.status = s;
+            self.status_error = e;
+        }
+    }
+
+    fn card_link(&mut self, ui: &mut egui::Ui) {
+        ui::card(ui, |ui| {
+            ui::card_header(ui, &self.grad, "AI", "Połącz z Claude i innymi", "Serwer MCP wbudowany w program");
+            if ui::toggle_row(ui, "Połączenie z AI", &mut self.ai.link) && self.ai.link {
+                self.ai.mtime = None;
+            }
+            ui.label(RichText::new("Włączone: projekt zapisuje się sam obok filmu, a zmiany od AI od razu widać w oknie.").color(MUTED).size(11.5));
+            let exe = std::env::current_exe().unwrap_or_else(|_| "transcribvision".into());
+            let mut say = None;
+            if ui::ghost_button(ui, "Kopiuj komendę dla Claude Code", true).on_hover_text("Wklej w terminalu, raz").clicked() {
+                ui.ctx().copy_text(format!("claude mcp add --scope user transcribvision -- \"{}\" mcp", exe.display()));
+                say = Some("Skopiowano. Wklej komendę w terminalu i uruchom Claude Code od nowa.");
+            }
+            if ui::ghost_button(ui, "Kopiuj konfigurację JSON", true).on_hover_text("Claude Desktop, Cursor i inne programy z MCP").clicked() {
+                let v = serde_json::json!({"mcpServers": {"transcribvision": {"command": exe, "args": ["mcp"]}}});
+                ui.ctx().copy_text(serde_json::to_string_pretty(&v).unwrap_or_default());
+                say = Some("Skopiowano. Wklej do pliku konfiguracji MCP w swoim programie AI i uruchom go od nowa.");
+            }
+            if ui::ghost_button(ui, "Kopiuj polecenie „zrób fragmenty”", true).clicked() {
+                ui.ctx().copy_text(mcp::PROMPT.to_string());
+                say = Some("Skopiowano polecenie dla AI.");
+            }
+            if ui::ghost_button(ui, "Kopiuj instrukcję montażu", true).on_hover_text("Dla AI bez MCP").clicked() {
+                ui.ctx().copy_text(mcp::INSTRUCTIONS.to_string());
+                say = Some("Skopiowano instrukcję.");
+            }
+            if let Some(s) = say {
+                self.status = s.into();
+                self.status_error = false;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_keeps_both_sides() {
+        let base = Project::new("x.mp4".into());
+        let snap = link::snapshot(&base);
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        mine.style.max_words = 7;
+        mine.language = "en".into();
+        theirs.add_shot(10.0, 1.0, 2.0, "ai").unwrap();
+        theirs.language = "de".into();
+        let m = merge(&snap, &mine, &theirs).unwrap();
+        assert_eq!((m.style.max_words, m.shots.len(), m.language.as_str()), (7, 1, "en"));
+    }
+}

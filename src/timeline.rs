@@ -73,6 +73,13 @@ impl App {
         if split {
             self.edit_split();
         }
+        let (mark_in, mark_out) = ctx.input_mut(|i| (i.consume_key(M::NONE, Key::I), i.consume_key(M::NONE, Key::O)));
+        if mark_in {
+            self.mark(false);
+        }
+        if mark_out {
+            self.mark(true);
+        }
         if del {
             self.edit_delete();
         }
@@ -440,6 +447,34 @@ impl App {
                 let clip = painter.with_clip_rect(r.shrink2(Vec2::new(5.0, 0.0)));
                 clip.text(Pos2::new(r.left() + 7.0, r.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(11.0), TEXT);
             }
+        }
+
+        // Fragmenty AI: pasek nad klipami (zakres źródła może trafić w kilka miejsc wyniku).
+        let bar_y = (ruler.bottom() + 1.0)..=(ruler.bottom() + 5.0);
+        let spans = |a: f64, b: f64| -> Vec<(f32, f32)> {
+            self.tl.segs.iter().filter(|s| s.src0 < b && s.src1 > a).map(|s| (x_of(s.out0 + (a.max(s.src0) - s.src0)), x_of(s.out0 + (b.min(s.src1) - s.src0)))).collect()
+        };
+        for s in &l.project.shots {
+            let (_, col) = crate::montaz::status_look(s.status);
+            let sel = self.ai.selected == Some(s.id);
+            for (x0, x1) in spans(s.src0, s.src1) {
+                painter.rect_filled(Rect::from_x_y_ranges(x0..=x1.max(x0 + 2.0), bar_y.clone()), 2.0, col);
+                if sel {
+                    painter.rect_filled(Rect::from_x_y_ranges(x0..=x1, vtrack.y_range()), 0.0, ACCENT2.gamma_multiply(0.18));
+                }
+            }
+        }
+        match (self.marked(), self.ai.mark_in.or(self.ai.mark_out)) {
+            (Some((a, b)), _) => {
+                for (x0, x1) in spans(a, b) {
+                    painter.rect_filled(Rect::from_x_y_ranges(x0..=x1, vtrack.y_range()), 0.0, ACCENT.gamma_multiply(0.30));
+                }
+            }
+            (None, Some(t)) => {
+                let x = x_of(self.tl.src_to_out_nearest(t));
+                painter.line_segment([Pos2::new(x, ruler.bottom()), Pos2::new(x, vtrack.bottom())], Stroke::new(2.0, ACCENT));
+            }
+            _ => {}
         }
 
         // Głowica.

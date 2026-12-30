@@ -68,7 +68,7 @@ pub fn export_mp4(proj: &Project, info: &MediaInfo, audio: Option<&Audio>, out: 
     }
     let tl = p.timeline(info.duration);
     let pages = p.pages(&tl);
-    let renderer = CaptionRenderer::new(p.style.font.as_deref())?;
+    let renderer = if opts.burn_captions && !pages.is_empty() { Some(CaptionRenderer::new(p.style.font.as_deref())?) } else { None };
     let (w, h) = (info.width & !1, info.height & !1);
     let (num, den) = fps_ratio(info.fps);
     let fps = num as f64 / den as f64;
@@ -86,6 +86,7 @@ pub fn export_mp4(proj: &Project, info: &MediaInfo, audio: Option<&Audio>, out: 
     let mut mux = Mp4Writer::new(file, WriterOptions::new(Brand::Mp4)).map_err(|e| anyhow!("MP4: {e}"))?;
     let vtrack = mux.add_track(TrackConfig::new(SampleEntry::avc(avcc, w as u16, h as u16), num)).map_err(|e| anyhow!("MP4: {e}"))?;
 
+    let mut comp = crate::shots::Compositor::new(crate::shots::active(&p));
     let mut reader = VideoReader::open(&info.path)?;
     let total = (tl.total * fps).round() as usize;
     let mut last: Option<Frame> = None;
@@ -102,12 +103,10 @@ pub fn export_mp4(proj: &Project, info: &MediaInfo, audio: Option<&Audio>, out: 
         let t_out = n as f64 / fps;
         let t_src = tl.out_to_src(t_out);
         let Some(src) = reader.frame_at(t_src, &mut last, fps)? else { break };
-        let mut f = crop_even(src, w, h);
-        if opts.burn_captions {
-            if let Some(pg) = page_at(&pages, t_out) {
-                if let Some(ov) = renderer.render(&p, pg, t_out, w, h) {
-                    composite_yuv(&mut f, &ov);
-                }
+        let mut f = crop_even(comp.apply(src, t_src), w, h);
+        if let (Some(r), Some(pg)) = (&renderer, page_at(&pages, t_out).filter(|_| !crate::shots::hides_captions(&p, t_src))) {
+            if let Some(ov) = r.render(&p, pg, t_out, w, h) {
+                composite_yuv(&mut f, &ov);
             }
         }
         let frame = YuvFrame { y: &f.y, u: &f.u, v: &f.v, y_stride: w, uv_stride: w / 2 };

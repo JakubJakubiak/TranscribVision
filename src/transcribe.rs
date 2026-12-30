@@ -120,6 +120,11 @@ pub const GPU_BACKEND: &str = if cfg!(target_os = "macos") {
     ""
 };
 
+/// Wycisz logi whisper.cpp (tryb MCP).
+pub fn quiet_logs() {
+    whisper_rs::install_logging_hooks();
+}
+
 /// Karty graficzne widoczne dla whisper.cpp (nazwy w kolejności numerów `gpu_device`).
 pub fn gpus() -> Vec<String> {
     if std::env::var_os("TV_DEBUG").is_none() {

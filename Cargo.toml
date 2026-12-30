@@ -1,6 +1,6 @@
 [package]
 name = "transcribvision"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 description = "Napisy do wideo: transkrypcja whisper.cpp, wycinanie pauz, animowane napisy z podświetlaniem słów. Czysty Rust."
 
@@ -25,6 +25,10 @@ rustfft = "6"
 rayon = "1"
 bytemuck = { version = "1", features = ["derive"] }
 dirs = "7"
+# Serwer MCP: klatki dla AI jako PNG w base64. SHA-256: sprawdzenie pobranego yt-dlp.
+png = "0.18"
+base64 = "0.23"
+sha2 = "0.10"
 
 # GPU (Metal) dla whisper.cpp zawsze na macOS. Na Windows/Linux GPU włącza cecha:
 # `--features vulkan` (NVIDIA, AMD, Intel; potrzebny Vulkan SDK przy budowaniu)

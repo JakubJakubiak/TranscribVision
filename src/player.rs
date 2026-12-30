@@ -11,6 +11,7 @@ use eframe::egui;
 use crate::media::{Audio, MediaInfo, VideoReader};
 use crate::preview::SharedPreview;
 use crate::project::Timeline;
+use crate::shots::{Compositor, ShotClip};
 
 pub struct Shared {
     pub playing: AtomicBool,
@@ -18,6 +19,9 @@ pub struct Shared {
     speed: AtomicU64,
     pub timeline: Mutex<Timeline>,
     pub alive: AtomicBool,
+    /// Gotowe klipy AI podmieniające fragmenty obrazu.
+    shots: Mutex<Vec<ShotClip>>,
+    shots_ver: AtomicU64,
     has_audio_clock: AtomicBool,
 }
 
@@ -55,6 +59,8 @@ impl Player {
             speed: AtomicU64::new(1f64.to_bits()),
             timeline: Mutex::new(Timeline::identity(info.duration)),
             alive: AtomicBool::new(true),
+            shots: Mutex::new(Vec::new()),
+            shots_ver: AtomicU64::new(0),
             has_audio_clock: AtomicBool::new(false),
         });
         let stream = audio.and_then(|a| start_audio(a, shared.clone()));
@@ -76,6 +82,16 @@ impl Player {
             s.set_pos(0.0);
         }
         s.playing.fetch_xor(true, Ordering::Relaxed);
+    }
+
+    pub fn set_shots(&self, shots: Vec<ShotClip>) {
+        let s = &self.shared;
+        if let Ok(mut cur) = s.shots.lock() {
+            if *cur != shots {
+                *cur = shots;
+                s.shots_ver.fetch_add(1, Ordering::Release);
+            }
+        }
     }
 
     /// Zmień oś (np. po wycięciu pauz), zachowując miejsce w źródle.
@@ -178,17 +194,26 @@ fn video_thread(info: MediaInfo, sh: Arc<Shared>, preview: SharedPreview, ctx: e
     let Ok(mut reader) = VideoReader::open(&info.path) else { return };
     let mut last = None;
     let mut shown_t = f64::NAN;
+    let mut comp = Compositor::default();
+    let mut comp_ver = 0;
     let mut clock = Instant::now();
     while sh.alive.load(Ordering::Relaxed) {
         advance_clock(&sh, &mut clock);
         let playing = sh.playing.load(Ordering::Relaxed);
         reader.set_draft(playing);
         let src = sh.timeline.lock().map(|t| t.out_to_src(sh.pos())).unwrap_or(0.0);
+        let ver = sh.shots_ver.load(Ordering::Acquire);
+        if ver != comp_ver {
+            comp_ver = ver;
+            comp = Compositor::new(sh.shots.lock().map(|s| s.clone()).unwrap_or_default());
+            shown_t = f64::NAN;
+        }
         let want_new = shown_t.is_nan() || (src - shown_t).abs() > 0.5 / info.fps;
         if want_new {
             if let Ok(Some(f)) = reader.frame_at(src, &mut last, info.fps) {
                 if f.t != shown_t {
                     shown_t = f.t;
+                    let f = comp.apply(f, src);
                     if let Ok(mut d) = preview.lock() {
                         d.frame = Some(Arc::new(f));
                         d.frame_ver += 1;

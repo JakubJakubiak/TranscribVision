@@ -190,7 +190,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
     let duration = t.duration as f64 / t.timescale as f64;
     let fps = if duration > 0.0 { t.samples.len() as f64 / duration } else { 30.0 };
     // Zaokrąglij do typowych wartości (29.97, 30, 25, 60…).
-    let fps = [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0].into_iter().find(|c| (c - fps).abs() < 0.6).unwrap_or(fps);
+    let fps = [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0].into_iter().min_by(|a, b| (a - fps).abs().total_cmp(&(b - fps).abs())).filter(|c| (c - fps).abs() < 0.6).unwrap_or(fps);
     Ok(MediaInfo { path: path.into(), width: w, height: h, fps, duration, has_video: true })
 }
 

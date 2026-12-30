@@ -9,6 +9,9 @@ Napisy do wideo, od zera w Rust. Wczytujesz film, wybierasz język (albo tłumac
 - **Szybki podgląd**: odtwarzanie od razu bez wyciętych fragmentów, w tempie 1× / 1,5× / 2×. Obraz składa shader WGSL (YUV→RGB i nałożenie napisów) w egui + wgpu.
 - **Animowane napisy**: Pop, Karaoke, Ramka pod słowem, Słowo po słowie, Tylko kolor. Aktywne słowo jest podświetlane kolorem mówcy, a mówców wykrywa się automatycznie (MFCC + k-średnich). Mówcę można też zmienić ręcznie (bardzo krótkie wtrącenia typu „Nice.” warto sprawdzić).
 - **Montaż jak w CapCut**: oś czasu z miniaturami klatek, falą dźwięku i ścieżką napisów. Klipy przeciąga się myszką (reszta sama się rozsuwa, bez dziur), przycina ciągnięciem krawędzi (z przyciąganiem do granic słów i głowicy), tnie klawiszem `S`, duplikuje `⌘D`, usuwa `Delete`; `⌘Z` / `⇧⌘Z` cofa i ponawia. Napisy idą za klipami, a pauzy wycinają się dalej wewnątrz klipów. Zoom: `⌘` + kółko lub gest, `⇧←/→` skok o sekundę.
+- **Montaż AI** (osobna zakładka): zaznaczasz krótki fragment, opisujesz scenę i oddajesz go AI. Gotowy klip podmienia tylko ten kawałek obrazu (albo nakłada grafikę z zielonego tła), dźwięk i reszta filmu zostają. Style do wyboru: Kinetyczny (domyślny), Czysty, Shorts, Kinowy, Komiks i Własny.
+- **Pobieranie filmów** z YouTube i innych stron (przez `yt-dlp`), od razu do montażu.
+- **Serwer MCP**: Claude, Codex, Cursor i inne AI widzą fragmenty, oglądają klatki, podłączają klipy i pomagają w zwykłym montażu.
 - **Eksport**: MP4 (H.264 + AAC) z wypalonymi napisami i wyciętymi pauzami, do tego SRT zwykły i SRT z kolorowym słowem.
 - **Cięcia do innego programu** (przycisk **Cięcia ▾**): te same fragmenty co w eksporcie (montaż z osi czasu i wycięte pauzy) jako lista cięć, którą wczytujesz w swoim programie montażowym przez *Plik → Importuj*, z oryginalnym filmem w pełnej jakości:
   - `film_ciecia.edl` (EDL CMX 3600): Premiere Pro, DaVinci Resolve, Avid, Vegas;
@@ -69,6 +72,23 @@ transcribvision cli film.mp4 --model base --cpu   # albo --gpu 1
 
 Projekt (słowa, styl, cięcia) zapisuje się obok filmu jako `film.napisy.json` i wczytuje automatycznie.
 
+## Montaż AI i MCP
+
+1. Otwórz film i przejdź do zakładki **Montaż AI**. Ustaw głowicę, naciśnij `I` (początek) i `O` (koniec), opisz scenę, kliknij **Dodaj fragment**. Do fragmentu możesz dołączyć grafiki, np. postać.
+2. Raz podłącz program do swojego AI. W karcie **Połącz z Claude i innymi** skopiuj komendę dla Claude Code albo konfigurację JSON. Komenda wygląda tak:
+
+```bash
+claude mcp add --scope user transcribvision -- "/ścieżka/do/TranscribVision.app/Contents/MacOS/TranscribVision" mcp
+```
+
+3. Skopiuj polecenie „zrób fragmenty” i wklej je w AI. Zmiany pojawiają się w oknie na żywo, `⌘Z` je cofa.
+
+AI dostaje instrukcję [docs/MONTAZ_AI.md](docs/MONTAZ_AI.md) i działający szablon sceny (`assets/szablon`). Do renderowania szablonu potrzebne są Node 18+, ffmpeg i Playwright. Sam program nadal nie potrzebuje ffmpeg.
+
+Przy włączonym połączeniu z AI projekt zapisuje się sam (`film.napisy.json`), a pliki fragmentów trafiają do `film.montaz/` obok filmu.
+
+Pobieranie bez okna: `transcribvision pobierz <adres> [katalog]`. Pobieraj tylko filmy, do których masz prawa.
+
 ## Moduły
 
 | Plik | Co robi |
@@ -83,3 +103,9 @@ Projekt (słowa, styl, cięcia) zapisuje się obok filmu jako `film.napisy.json`
 | `player.rs` | dźwięk przez cpal (zegar), dekodowanie obrazu w wątku |
 | `export.rs` | eksport MP4 |
 | `app.rs` | interfejs egui |
+| `montaz.rs` | zakładka Montaż AI, wymiana zmian z AI na żywo |
+| `shots.rs` | podmiana fragmentu klipem, nakładka z zielonego tła |
+| `styles.rs` | style montażu AI |
+| `mcp.rs` | serwer MCP (stdio) |
+| `link.rs` | wspólny plik projektu okna i MCP |
+| `yt.rs` | pobieranie przez yt-dlp, łączenie obrazu z dźwiękiem |

@@ -118,6 +118,69 @@ pub struct Project {
     /// Montaż: fragmenty źródła w kolejności wyniku (pusto = cały film).
     #[serde(default)]
     pub clips: Vec<Clip>,
+    /// Fragmenty do przerobienia przez AI (zakładka „Montaż AI”).
+    #[serde(default)]
+    pub shots: Vec<Shot>,
+    /// Styl montażu AI wspólny dla fragmentów.
+    #[serde(default)]
+    pub ai_style: crate::styles::AiStyle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShotStatus {
+    #[default]
+    Todo,
+    InProgress,
+    Ready,
+    NeedsFix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShotMode {
+    /// Gotowy klip zastępuje obraz fragmentu.
+    #[default]
+    Replace,
+    /// Klip na zielonym tle (#00FF00) jest nakładany na oryginalny obraz.
+    Overlay,
+}
+
+/// Mały fragment filmu z opisem sceny; po przeróbce wskazuje gotowy klip,
+/// który podmienia tylko ten kawałek obrazu (dźwięk i napisy zostają).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shot {
+    pub id: u64,
+    /// Zakres w czasie pliku źródłowego (s).
+    pub src0: f64,
+    pub src1: f64,
+    /// Opis sceny: co ma być widać.
+    #[serde(default)]
+    pub desc: String,
+    /// Styl tylko dla tego fragmentu (None = styl projektu).
+    #[serde(default)]
+    pub style: Option<String>,
+    /// Grafiki do użycia w scenie (np. postać, logo).
+    #[serde(default)]
+    pub refs: Vec<PathBuf>,
+    #[serde(default)]
+    pub status: ShotStatus,
+    /// Odpowiedź AI: co zrobiła albo o co pyta.
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub clip: Option<PathBuf>,
+    #[serde(default)]
+    pub mode: ShotMode,
+    #[serde(default = "yes")]
+    pub on: bool,
+    /// Nie rysuj napisów programu, gdy klip sam pokazuje słowa.
+    #[serde(default)]
+    pub hide_captions: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Klip montażu: zakres źródła. Pauzy są wycinane wewnątrz klipów.
@@ -143,7 +206,7 @@ pub fn default_speakers(n: usize) -> Vec<Speaker> {
 
 impl Project {
     pub fn new(video: PathBuf) -> Self {
-        Project { video, language: "pl".into(), translate: false, prompt: String::new(), words: Vec::new(), speakers: default_speakers(1), style: Style::default(), cuts: CutSettings::default(), clips: Vec::new() }
+        Project { video, language: "pl".into(), translate: false, prompt: String::new(), words: Vec::new(), speakers: default_speakers(1), style: Style::default(), cuts: CutSettings::default(), clips: Vec::new(), shots: Vec::new(), ai_style: Default::default() }
     }
 
     /// Plik projektu obok wideo: `film.mp4` → `film.napisy.json`.
@@ -153,7 +216,10 @@ impl Project {
 
     pub fn save(&self) -> Result<PathBuf> {
         let p = Self::sidecar(&self.video);
-        std::fs::write(&p, serde_json::to_vec_pretty(self)?)?;
+        // Zapis przez plik tymczasowy: AI (MCP) i okno czytają ten sam plik, nigdy w połowie zapisu.
+        let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, &p)?;
         Ok(p)
     }
 
@@ -313,6 +379,39 @@ impl Project {
             c.src0 = src0.clamp(0.0, duration - 0.1);
             c.src1 = src1.clamp(c.src0 + 0.1, duration);
         }
+    }
+
+    /// Usuń z montażu zakres źródła `a..b` (we wszystkich klipach).
+    pub fn cut_range(&mut self, duration: f64, a: f64, b: f64) -> Result<()> {
+        self.ensure_clips(duration);
+        let mut id = self.next_id();
+        let mut out = Vec::new();
+        for c in &self.clips {
+            for (k, (s, e)) in subtract(&[(c.src0, c.src1)], a, b).into_iter().filter(|r| r.1 - r.0 >= 0.1).enumerate() {
+                out.push(Clip { id: if k == 0 { c.id } else { id }, src0: s, src1: e });
+                if k > 0 {
+                    id += 1;
+                }
+            }
+        }
+        if out.is_empty() {
+            anyhow::bail!("po wycięciu nic by nie zostało");
+        }
+        self.clips = out;
+        Ok(())
+    }
+
+    /// Dodaj fragment dla AI. Zwraca jego numer.
+    pub fn add_shot(&mut self, duration: f64, a: f64, b: f64, desc: &str) -> Result<u64> {
+        let ok = a.is_finite() && b.is_finite();
+        let (a, b) = (a.min(b).max(0.0), a.max(b).min(duration));
+        if !ok || b - a < 0.2 {
+            anyhow::bail!("fragment musi mieć co najmniej 0,2 s i leżeć w filmie (0–{duration:.2} s)");
+        }
+        let id = self.shots.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        self.shots.push(Shot { id, src0: a, src1: b, desc: desc.into(), style: None, refs: Vec::new(), status: ShotStatus::Todo, note: String::new(), clip: None, mode: ShotMode::Replace, on: true, hide_captions: false });
+        self.shots.sort_by(|x, y| x.src0.total_cmp(&y.src0));
+        Ok(id)
     }
 
     /// Podział słów na plansze napisów (czasy w osi wyniku, kolejność montażu).
@@ -562,6 +661,35 @@ mod tests {
         assert_eq!(pages[0].words[0].text, "C");
         assert_eq!(pages.last().unwrap().words.last().unwrap().text, "B.");
         assert!(pages.windows(2).all(|w| w[0].start <= w[1].start));
+    }
+
+    #[test]
+    fn cut_range_splits_clip_and_keeps_rest() {
+        let mut p = proj();
+        p.cuts.enabled = false;
+        p.cut_range(10.0, 3.0, 4.0).unwrap();
+        assert_eq!(p.clips.len(), 2);
+        assert_ne!(p.clips[0].id, p.clips[1].id);
+        assert!((p.timeline(10.0).total - 9.0).abs() < 1e-9);
+        assert!(p.cut_range(10.0, 0.0, 10.0).is_err());
+        assert_eq!(p.clips.len(), 2);
+    }
+
+    #[test]
+    fn shots_are_validated_sorted_and_old_projects_load() {
+        let mut p = proj();
+        assert!(p.add_shot(10.0, 12.0, 14.0, "").is_err());
+        assert!(p.add_shot(10.0, f64::NAN, f64::NAN, "").is_err());
+        p.add_shot(10.0, 7.0, 5.0, "b").unwrap();
+        p.add_shot(10.0, 1.0, 2.0, "a").unwrap();
+        assert_eq!((p.shots[0].desc.as_str(), p.shots[1].src0), ("a", 5.0));
+        // Projekt zapisany starszą wersją (bez pól AI) nadal się wczytuje, ze stylem domyślnym.
+        let mut v = serde_json::to_value(&p).unwrap();
+        v.as_object_mut().unwrap().remove("shots");
+        v.as_object_mut().unwrap().remove("ai_style");
+        let old: Project = serde_json::from_value(v).unwrap();
+        assert!(old.shots.is_empty());
+        assert_eq!(old.ai_style.id, crate::styles::PRESETS[0].id);
     }
 
     #[test]
