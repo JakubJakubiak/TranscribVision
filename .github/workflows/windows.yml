@@ -27,6 +27,9 @@ jobs:
       # bindgen (whisper-rs-sys) potrzebuje libclang z LLVM zainstalowanego na runnerze.
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
       FEATURES: ${{ matrix.variant == 'gpu' && '--features vulkan' || '' }}
+      # Bez tego whisper.cpp dopasowuje się do procesora runnera (AVX512) i program nie działa
+      # na zwykłych komputerach. OFF = AVX2 + FMA + F16C.
+      GGML_NATIVE: "OFF"
       # Krótki katalog buildu: shadery Vulkana w whisper.cpp tworzą tak głębokie ścieżki,
       # że spod D:\a\TranscribVision\TranscribVision\target MSBuild przekracza limit 260 znaków.
       CARGO_TARGET_DIR: C:\t
@@ -39,7 +42,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.variant }}
+          # Zmień klucz po zmianie flag GGML_*: whisper.cpp nie przebuduje się sam z pamięci podręcznej.
+          key: ${{ matrix.variant }}-avx2
           workspaces: ". -> C:\\t"
 
       # Vulkan SDK (nagłówki, vulkan-1.lib i kompilator shaderów glslc) potrzebny tylko do budowania;
@@ -48,7 +52,8 @@ jobs:
         if: matrix.variant == 'gpu'
         uses: jakoch/install-vulkan-sdk-action@v1
         with:
-          vulkan_version: latest
+          # Przypięte: glslc z 1.4.370.0 odrzuca shadery whisper.cpp („RoundingModeRTE… multiple times”).
+          vulkan_version: 1.4.363.1
           install_runtime: false
           cache: true
           stripdown: true
@@ -58,6 +63,14 @@ jobs:
 
       - name: Build
         run: cargo build --release ${{ env.FEATURES }}
+
+      - name: Sprawdź, czy whisper.cpp nie wymaga AVX512
+        shell: pwsh
+        run: |
+          $c = @(Get-ChildItem C:/t/release/build -Recurse -Filter CMakeCache.txt | Where-Object FullName -Match 'whisper-rs-sys')
+          if ($c.Count -eq 0) { throw "brak CMakeCache.txt" }
+          $c | Select-String '^GGML_(NATIVE|AVX2|AVX512):' | ForEach-Object Line
+          if ($c | Select-String '^GGML_(NATIVE|AVX512):BOOL=ON') { throw "build tylko dla nowych procesorow" }
 
       - name: Paczka zip
         shell: pwsh
