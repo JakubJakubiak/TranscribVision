@@ -5,6 +5,7 @@ Napisy do wideo, od zera w Rust. Wczytujesz film, wybierasz język (albo tłumac
 ![Okno aplikacji](docs/okno.png)
 
 - **Transkrypcja**: whisper.cpp przez `whisper-rs`, na karcie graficznej (Metal na Macu, Vulkan lub CUDA na Windows) albo na procesorze, z czasami pojedynczych słów. Postęp widać krok po kroku: wczytanie modelu, rozpoznawanie mowy z ostatnimi słowami i pozostałym czasem, dopasowanie słów, mówcy. Pole **Słownik** podpowiada nazwy własne i trudne słowa. Modele ggml pobiera się w aplikacji (polecany `large-v3-turbo-q5_0`, 547 MB) do `~/Library/Application Support/TranscribVision/models`.
+- **Drugi silnik: tinyasr** (na liście modeli). [tinyasr](https://github.com/dkaraush/tinyasr) liczy na samym procesorze, pobiera 30–40 MB na język zamiast 547 MB i zna 75 języków. Sam wykrywa język, a pole **Słownik** też działa. Nie tłumaczy na angielski; do tego wybierz Whisper.
 - **Wycinanie pauz**: granice słów są dociągane do rzeczywistego dźwięku (energia RMS), potem cisza dłuższa niż próg jest wycinana, z zapasem po bokach. „Yyy/eee” usuwa się jednym przyciskiem, a pojedyncze słowa prawym przyciskiem.
 - **Szybki podgląd**: odtwarzanie od razu bez wyciętych fragmentów, w tempie 1× / 1,5× / 2×. Obraz składa shader WGSL (YUV→RGB i nałożenie napisów) w egui + wgpu.
 - **Animowane napisy**: Pop, Karaoke, Ramka pod słowem, Słowo po słowie, Tylko kolor. Aktywne słowo jest podświetlane kolorem mówcy, a mówców wykrywa się automatycznie (MFCC + k-średnich). Mówcę można też zmienić ręcznie (bardzo krótkie wtrącenia typu „Nice.” warto sprawdzić).
@@ -35,6 +36,15 @@ Cały tor mediów jest w czystym Rust, bez ffmpeg: dekodery H.264/HEVC, enkoder 
 
 - Polskie nagranie 17,7 s z dwoma głosami i wstawionymi pauzami: tekst bezbłędny, transkrypcja **~3 s na GPU**. Wycięto 3,6 s ciszy, a wynik transkrybuje się ponownie słowo w słowo, więc nic nie jest ucięte. Mówcy przypisani poprawnie.
 - Angielskie demo: 39 słów, poprawnie.
+- tinyasr (procesor, 4 wątki) i large-v3-turbo q5 (GPU) na 10 minutach ludzkich nagrań ze zbioru FLEURS:
+
+  | | tinyasr | Whisper large-v3-turbo q5 |
+  |---|---|---|
+  | czas transkrypcji 10 min | **ok. 5 s** | ok. 47 s |
+  | błędne słowa, polski | 8,7% | **7,7%** |
+  | błędne słowa, angielski | 6,4% | **4,4%** |
+
+  Błędy liczone zdanie po zdaniu (59 zdań po polsku, 58 po angielsku).
 - Czasy słów: DTW whisper.cpp (dokładne początki) i dociągnięcie do energii dźwięku (końce przed pauzą, spóźnione początki).
 - Uwaga: `set_abort_callback_safe` w whisper-rs 0.16 ma błąd (losowe „przerwij” → `GenericError(-6)` „failed to encode”), dlatego program używa własnego wywołania na `AtomicBool`. Gdy GPU zawiedzie, transkrypcja sama przechodzi na CPU.
 
@@ -67,6 +77,7 @@ Tryb bez okna (testy, skrypty):
 
 ```bash
 transcribvision cli film.mp4 --model large-v3-turbo-q5_0 --lang pl --speakers 2 --anim pop --out wynik.mp4
+transcribvision cli film.mp4 --model tinyasr --lang auto   # drugi silnik, model pobierze się sam
 transcribvision gpus                       # lista kart graficznych
 transcribvision cli film.mp4 --model base --cpu   # albo --gpu 1
 ```
@@ -104,6 +115,7 @@ Pobieranie bez okna: `transcribvision pobierz <adres> [katalog]`. Pobieraj tylko
 |---|---|
 | `media.rs` | MP4/MOV → klatki YUV 4:2:0 (H.264, HEVC 8/10-bit, obrót), audio → f32, resampling do 16 kHz |
 | `transcribe.rs` | whisper-rs, katalog i pobieranie modeli, dopasowanie granic słów do dźwięku |
+| `tiny.rs` + `vendor/tinyasr` | silnik tinyasr: języki, pobieranie i sprawdzanie modeli, transkrypcja na CPU |
 | `speakers.rs` | rozpoznawanie mówców bez modelu |
 | `cutlist.rs` | lista cięć: EDL, FCPXML, XML Premiere |
 | `project.rs` | słowa, styl, wycinanie pauz, oś czasu źródło↔wynik, plansze napisów, SRT |

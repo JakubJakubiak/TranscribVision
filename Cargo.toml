@@ -11,6 +11,8 @@ egui-wgpu = "0.37"
 whisper-rs = "0.16"
 # Ta sama wersja co w whisper-rs: lista urządzeń GPU z rejestru ggml.
 whisper-rs-sys = "0.15"
+# Drugi, lekki silnik rozpoznawania mowy (CPU, ~30 MB na język). Patrz vendor/tinyasr/SKAD.md.
+tinyasr = { path = "vendor/tinyasr" }
 craft-video = { git = "https://github.com/storytold/craft-libs", rev = "156b491b91f3693f4fce53bf69bb97791f51198f", features = ["h264-decode", "h264-encode", "hevc-decode", "threads"] }
 craft-media = { git = "https://github.com/storytold/craft-libs", rev = "156b491b91f3693f4fce53bf69bb97791f51198f", default-features = false, features = ["isobmff"] }
 craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "156b491b91f3693f4fce53bf69bb97791f51198f", default-features = false, features = ["aac-decode", "aac-encode", "decode-native", "rayon"] }
@@ -25,10 +27,11 @@ rustfft = "6"
 rayon = "1"
 bytemuck = { version = "1", features = ["derive"] }
 dirs = "7"
-# Serwer MCP: klatki dla AI jako PNG w base64. SHA-256: sprawdzenie pobranego yt-dlp.
+# Serwer MCP: klatki dla AI jako PNG w base64. SHA-256: sprawdzenie pobranego yt-dlp i modeli tinyasr (.gz).
 png = "0.18"
 base64 = "0.23"
 sha2 = "0.10"
+flate2 = "1"
 
 # GPU (Metal) dla whisper.cpp zawsze na macOS. Na Windows/Linux GPU włącza cecha:
 # `--features vulkan` (NVIDIA, AMD, Intel; potrzebny Vulkan SDK przy budowaniu)

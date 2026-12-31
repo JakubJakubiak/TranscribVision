@@ -3246,6 +3246,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyasr"
+version = "0.1.0"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3330,6 +3334,7 @@ dependencies = [
  "dirs",
  "eframe",
  "egui-wgpu",
+ "flate2",
  "png",
  "rayon",
  "rfd",
@@ -3337,6 +3342,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tinyasr",
  "ureq",
  "whisper-rs",
  "whisper-rs-sys",

@@ -19,6 +19,7 @@ mod styles;
 mod transcribe;
 mod thumbs;
 mod timeline;
+mod tiny;
 mod ui;
 mod yt;
 
@@ -78,9 +79,9 @@ fn main() -> Result<()> {
 }
 
 /// Tryb bez okna:
-/// `transcribvision cli <wideo> [--model ID|ŚCIEŻKA] [--lang pl] [--translate] [--prompt "nazwy"] [--speakers N]
+/// `transcribvision cli <wideo> [--model ID|ŚCIEŻKA|tinyasr] [--lang pl] [--translate] [--prompt "nazwy"] [--speakers N]
 ///  [--words plik.json] [--out wynik.mp4] [--no-cut] [--anim pop|karaoke|box|bounce|color] [--frame SEK plik.ppm]
-///  [--cpu | --gpu NR] [--cutlist]   (--cutlist: EDL, FCPXML i XML Premiere obok filmu)`
+///  [--cpu | --gpu NR] [--beam] [--cutlist]   (--cutlist: EDL, FCPXML i XML Premiere obok filmu)`
 fn cli(args: &[String]) -> Result<()> {
     let video = PathBuf::from(args.first().context("podaj plik wideo")?);
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
@@ -110,13 +111,14 @@ fn cli(args: &[String]) -> Result<()> {
     }
     if let Some(m) = get("--model") {
         let path = if m.ends_with(".bin") { PathBuf::from(&m) } else { transcribe::model_path(&m) };
-        if !path.exists() {
+        // tinyasr sam pobiera brakujące pliki (~36 MB).
+        if m != tiny::ID && !path.exists() {
             bail!("brak modelu {}", path.display());
         }
         let a16 = audio.as_ref().context("brak audio")?.to_mono_16k();
         let t0 = std::time::Instant::now();
         let device = if has("--cpu") { transcribe::Device::Cpu } else { get("--gpu").and_then(|g| g.parse().ok()).map_or(transcribe::Device::Auto, transcribe::Device::Gpu) };
-        let opts = transcribe::Options { language: proj.language.clone(), translate: proj.translate, beam: false, prompt: proj.prompt.clone(), device };
+        let opts = transcribe::Options { language: proj.language.clone(), translate: proj.translate, beam: has("--beam"), prompt: proj.prompt.clone(), device, fetch: true };
         let prog: transcribe::Report = Arc::new(|p, stage, detail| eprint!("\r\x1b[2K{:3.0}%  {stage}  {detail}", p * 100.0));
         let t = transcribe::transcribe(&a16, &path, &opts, prog, Arc::new(AtomicBool::new(false)))?;
         proj.words = t.words;

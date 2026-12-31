@@ -1,5 +1,6 @@
 //! Rozpoznawanie mowy: whisper.cpp przez whisper-rs (GPU: Metal na Macu, Vulkan/CUDA na Windows),
 //! słowa z czasami, potem dociągnięcie granic słów do rzeczywistego dźwięku.
+//! Drugi silnik, tinyasr, jest w `tiny.rs`; wybiera się go jak model.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,8 @@ pub const MODELS: &[ModelInfo] = &[
     ModelInfo { id: "medium", label: "medium", mb: 1530 },
     ModelInfo { id: "small", label: "small", mb: 488 },
     ModelInfo { id: "base", label: "base (szybki, słabszy)", mb: 148 },
-    ModelInfo { id: "tiny", label: "tiny (najszybszy)", mb: 78 },
+    ModelInfo { id: "tiny", label: "tiny (najmniejszy Whisper)", mb: 78 },
+    ModelInfo { id: crate::tiny::ID, label: "tinyasr (najszybszy, 75 języków)", mb: 36 },
 ];
 
 pub const LANGUAGES: &[(&str, &str)] = &[
@@ -46,31 +48,57 @@ pub fn models_dir() -> PathBuf {
 }
 
 pub fn model_path(id: &str) -> PathBuf {
+    if id == crate::tiny::ID {
+        return crate::tiny::dir();
+    }
     models_dir().join(format!("ggml-{id}.bin"))
 }
 
-pub fn model_installed(id: &str) -> bool {
+/// Czy da się transkrybować w tym języku (tinyasr ma osobny plik na grupę języków).
+pub fn model_installed(id: &str, lang: &str) -> bool {
+    if id == crate::tiny::ID {
+        return crate::tiny::missing_mb(lang) == 0;
+    }
     model_path(id).metadata().map(|m| m.len() > 1_000_000).unwrap_or(false)
 }
 
+/// Ile MB zostało do pobrania dla modelu i języka.
+pub fn download_mb(id: &str, lang: &str) -> u32 {
+    if id == crate::tiny::ID {
+        return crate::tiny::missing_mb(lang);
+    }
+    MODELS.iter().find(|m| m.id == id).map_or(0, |m| m.mb)
+}
+
 /// Pobierz model (z postępem 0..1). Plik pojawia się dopiero po pełnym pobraniu.
-pub fn download_model(id: &str, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<PathBuf> {
-    use std::io::{Read, Write};
-    let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{id}.bin");
-    std::fs::create_dir_all(models_dir())?;
+pub fn download_model(id: &str, lang: &str, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<()> {
+    if id == crate::tiny::ID {
+        return crate::tiny::download(lang, progress, cancel);
+    }
     let dest = model_path(id);
     let part = dest.with_extension("part");
-    let resp = ureq::get(&url).call().map_err(|e| anyhow!("pobieranie {url}: {e}"))?;
+    fetch(&format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{id}.bin"), &part, progress, cancel)?;
+    std::fs::rename(&part, &dest)?;
+    Ok(())
+}
+
+/// Pobierz adres do pliku; przerwane pobieranie usuwa plik.
+pub(crate) fn fetch(url: &str, part: &Path, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<()> {
+    use std::io::{Read, Write};
+    if let Some(d) = part.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let resp = ureq::get(url).call().map_err(|e| anyhow!("pobieranie {url}: {e}"))?;
     let total: u64 = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut body = resp.into_body();
     let mut reader = body.as_reader();
-    let mut file = std::fs::File::create(&part)?;
+    let mut file = std::fs::File::create(part)?;
     let mut buf = vec![0u8; 1 << 16];
     let mut done = 0u64;
     loop {
         if cancel.load(Ordering::Relaxed) {
             drop(file);
-            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(part);
             bail!("przerwano");
         }
         let n = reader.read(&mut buf)?;
@@ -84,18 +112,19 @@ pub fn download_model(id: &str, progress: &dyn Fn(f32), cancel: &AtomicBool) -> 
         }
     }
     file.flush()?;
-    std::fs::rename(&part, &dest)?;
-    Ok(dest)
+    Ok(())
 }
 
 pub struct Options {
     pub language: String,
     pub translate: bool,
     pub beam: bool,
-    /// Podpowiedź dla Whispera: nazwy własne i trudne słowa (initial prompt).
+    /// Podpowiedź: nazwy własne i trudne słowa (Whisper: initial prompt, tinyasr: frazy rozdzielone przecinkami).
     pub prompt: String,
-    /// Na czym liczyć.
+    /// Na czym liczyć (tylko Whisper; tinyasr zawsze liczy na procesorze).
     pub device: Device,
+    /// Czy wolno dociągnąć brakujący model języka (tinyasr przy wykrywaniu języka).
+    pub fetch: bool,
 }
 
 /// Urządzenie dla whisper.cpp.
@@ -172,6 +201,9 @@ pub struct Transcript {
 /// Transkrypcja mono 16 kHz na wybranym urządzeniu; gdy GPU zawiedzie (np. brak sterownika
 /// albo pamięci), w trybie Auto powtarza na CPU.
 pub fn transcribe(audio: &[f32], model: &Path, opts: &Options, progress: Report, cancel: Arc<AtomicBool>) -> Result<Transcript> {
+    if model == crate::tiny::dir() {
+        return crate::tiny::transcribe(audio, opts, progress, cancel);
+    }
     let t0 = std::time::Instant::now();
     let gpus = if GPU_BACKEND.is_empty() || std::env::var_os("TV_CPU").is_some() { Vec::new() } else { gpus() };
     let gpu = match opts.device {
@@ -315,6 +347,15 @@ pub fn rms_frames(audio: &[f32], rate: u32) -> Vec<f32> {
     audio.chunks(hop).map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt()).collect()
 }
 
+/// Próg głośności mowy dla niepustych ramek RMS.
+pub fn loud_threshold(rms: &[f32]) -> f32 {
+    let mut sorted = rms.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let floor = sorted[sorted.len() / 10];
+    let peak = sorted[sorted.len() * 98 / 100].max(1e-6);
+    (floor * 3.0).max(peak * 0.04)
+}
+
 /// Zwęża słowa do fragmentów z dźwiękiem: Whisper często „rozciąga” słowo na ciszę po nim,
 /// przez co pauzy wyglądają na krótsze, niż są.
 pub fn refine_bounds(words: &mut [Word], audio: &[f32], rate: u32) {
@@ -322,11 +363,7 @@ pub fn refine_bounds(words: &mut [Word], audio: &[f32], rate: u32) {
     if rms.is_empty() {
         return;
     }
-    let mut sorted = rms.clone();
-    sorted.sort_by(f32::total_cmp);
-    let floor = sorted[sorted.len() / 10];
-    let peak = sorted[sorted.len() * 98 / 100].max(1e-6);
-    let thr = (floor * 3.0).max(peak * 0.04);
+    let thr = loud_threshold(&rms);
     let fr = |t: f64| ((t * 100.0) as usize).min(rms.len() - 1);
     for w in words.iter_mut() {
         let (mut a, mut b) = (fr(w.start), fr(w.end));
@@ -419,7 +456,7 @@ struct Live {
     best: std::sync::atomic::AtomicU32,
 }
 
-fn clock(t: f64) -> String {
+pub(crate) fn clock(t: f64) -> String {
     let t = t.max(0.0) as u64;
     format!("{}:{:02}", t / 60, t % 60)
 }

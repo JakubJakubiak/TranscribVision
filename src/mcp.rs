@@ -443,20 +443,19 @@ impl Server {
                 Ok(vec![text("Zmieniono wygląd napisów.")])
             }
             "transcribe" => {
+                let language = a["language"].as_str().map(String::from).unwrap_or(link::read(&video)?.language);
                 let model = match a["model"].as_str() {
                     Some(m) => transcribe::MODELS.iter().find(|x| x.id == m).map(|x| x.id).context("nieznany model")?,
-                    None => transcribe::MODELS.iter().find(|m| transcribe::model_installed(m.id)).map(|m| m.id).context("nie ma pobranego modelu; poproś użytkownika o pobranie go w zakładce Napisy")?,
+                    None => transcribe::MODELS.iter().find(|m| transcribe::model_installed(m.id, &language)).map(|m| m.id).context("nie ma pobranego modelu; poproś użytkownika o pobranie go w zakładce Napisy")?,
                 };
-                if !transcribe::model_installed(model) {
-                    bail!("model {model} nie jest pobrany");
+                if !transcribe::model_installed(model, &language) {
+                    bail!("model {model} nie jest pobrany (język: {language})");
                 }
-                let lang = a["language"].as_str().map(String::from);
                 let n = a["speakers"].as_u64().unwrap_or(1).clamp(1, 6) as usize;
                 self.start("transcribe", move |rep| {
                     let p = link::read(&video)?;
                     let a16 = media::load_audio(&video)?.to_mono_16k();
-                    let language = lang.unwrap_or(p.language);
-                    let opts = transcribe::Options { language: language.clone(), translate: false, beam: false, prompt: p.prompt, device: transcribe::Device::Auto };
+                    let opts = transcribe::Options { language: language.clone(), translate: false, beam: false, prompt: p.prompt, device: transcribe::Device::Auto, fetch: false };
                     let mut t = transcribe::transcribe(&a16, &transcribe::model_path(model), &opts, Arc::new(move |p, s, _| rep(p, s)), Arc::new(AtomicBool::new(false)))?;
                     speakers::diarize(&mut t.words, &a16, n);
                     let count = t.words.len();
@@ -751,7 +750,7 @@ fn tools() -> Value {
         tool("cut_words", "Wytnij lub przywróć słowa o podanych numerach.", json!({"indices": {"type": "array", "items": {"type": "integer"}}, "cut": boo("false = przywróć")}), &["indices"], false),
         tool("set_captions", "Zmień wygląd napisów i wycinanie pauz.", json!({"anim": en(&["pop", "karaoke", "box", "bounce", "color"], "animacja"), "size": num("0.03–0.16 krótszego boku"), "pos_y": num("0.08 góra – 0.95 dół"), "max_words": int("słów na planszy"), "uppercase": boo("wielkie litery"), "text_color": st("#rrggbb"), "highlight": st("#rrggbb"), "cut_pauses": boo("wycinaj pauzy")}), &[], false),
         tool("download_video", "Pobierz film z YouTube lub innej strony (tylko taki, do którego użytkownik ma prawa) i otwórz go w programie. Działa w tle.", json!({"url": st("adres filmu"), "max_height": int("najwyższa rozdzielczość, domyślnie 1080")}), &["url"], false),
-        tool("transcribe", "Rozpoznaj słowa (Whisper na komputerze użytkownika). Zastępuje obecną transkrypcję. Działa w tle.", json!({"language": st("np. pl, en, auto"), "speakers": int("liczba mówców"), "model": st("id modelu; domyślnie pierwszy pobrany")}), &[], false),
+        tool("transcribe", "Rozpoznaj słowa (Whisper lub tinyasr, na komputerze użytkownika). Zastępuje obecną transkrypcję. Działa w tle.", json!({"language": st("np. pl, en, auto"), "speakers": int("liczba mówców"), "model": st("id modelu, np. large-v3-turbo-q5_0 albo tinyasr (najszybszy); domyślnie pierwszy pobrany")}), &[], false),
         tool("export_video", "Zapisz gotowy film MP4 z klipami AI i napisami. Działa w tle.", json!({"path": st("ścieżka .mp4; domyślnie obok filmu"), "captions": boo("wypal napisy"), "overwrite": boo("nadpisz istniejący plik")}), &[], false),
         tool("job_status", "Postęp zadania w tle.", json!({}), &[], true),
         tool("open_in_app", "Otwórz film w oknie programu.", json!({"video": st("pełna ścieżka")}), &["video"], false),

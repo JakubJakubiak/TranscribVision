@@ -15,7 +15,7 @@ use crate::preview::{self, PreviewCallback, PreviewData, SharedPreview};
 use crate::project::{self, Anim, Page, Project, Timeline, Word};
 use crate::render::{CaptionRenderer, SYSTEM_FONTS};
 use crate::ui::{self, ACCENT, ACCENT2, BG, BORDER, CARD, CARD_HI, DANGER, MUTED, PANEL, TEXT};
-use crate::{speakers, transcribe};
+use crate::{speakers, tiny, transcribe};
 
 const FILLERS: &[&str] = &["yyy", "yy", "eee", "ee", "eh", "ehm", "em", "emm", "mmm", "hmm", "hm", "mhm", "um", "uh", "uhm", "erm", "ah", "aaa"];
 const VIDEO_EXT: &[&str] = &["mp4", "mov", "m4v", "m4a", "wav", "mp3"];
@@ -187,7 +187,7 @@ impl App {
         }
         let grad = ui::install(&cc.egui_ctx);
         let (tx, rx) = channel();
-        let model = transcribe::MODELS.iter().find(|m| transcribe::model_installed(m.id)).map_or(transcribe::MODELS[0].id, |m| m.id).to_string();
+        let model = transcribe::MODELS.iter().find(|m| transcribe::model_installed(m.id, "auto")).map_or(transcribe::MODELS[0].id, |m| m.id).to_string();
         App {
             grad,
             preview: Arc::new(Mutex::new(PreviewData::default())),
@@ -328,12 +328,12 @@ impl App {
             return;
         }
         let path = transcribe::model_path(&self.model);
-        if !path.exists() {
+        if !transcribe::model_installed(&self.model, &l.project.language) {
             self.set_status("Najpierw pobierz model.", true);
             return;
         }
         let audio = l.audio16.clone();
-        let opts = transcribe::Options { language: l.project.language.clone(), translate: l.project.translate, beam: self.beam, prompt: l.project.prompt.clone(), device: self.device };
+        let opts = transcribe::Options { language: l.project.language.clone(), translate: l.project.translate && self.model != tiny::ID, beam: self.beam, prompt: l.project.prompt.clone(), device: self.device, fetch: true };
         let n = self.num_speakers;
         let tx = self.tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -349,7 +349,8 @@ impl App {
                     let _ = tx.send(JobMsg::Progress(0.97, STAGE_SPEAKERS.into(), if n > 1 { format!("{n} mówców, barwa i wysokość głosu") } else { "jeden mówca".into() }));
                     speakers::diarize(&mut t.words, &audio, n);
                     let speed = audio_len / t.seconds.max(0.01);
-                    let info = format!("w {} ({speed:.1}× szybciej niż nagranie) · {}", clock(t.seconds), t.device);
+                    let took = if t.seconds < 10.0 { format!("{:.1} s", t.seconds) } else { clock(t.seconds) };
+                    let info = format!("w {took} ({speed:.1}× szybciej niż nagranie) · {}", t.device);
                     let _ = tx.send(JobMsg::Words(t.words, n, info));
                 }
                 Err(e) => {
@@ -361,16 +362,17 @@ impl App {
 
     fn start_download(&mut self) {
         let id = self.model.clone();
+        let lang = self.loaded.as_ref().map_or("auto".to_string(), |l| l.project.language.clone());
         let tx = self.tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.job = Some(Job::new(format!("Pobieranie {id}"), "huggingface.co", Vec::new(), cancel.clone()));
         std::thread::spawn(move || {
             let ptx = tx.clone();
-            let r = transcribe::download_model(&id, &move |p| {
+            let r = transcribe::download_model(&id, &lang, &move |p| {
                 let _ = ptx.send(JobMsg::Progress(p, "Pobieranie".into(), String::new()));
             }, &cancel);
             let _ = tx.send(match r {
-                Ok(_) => JobMsg::Downloaded(id),
+                Ok(()) => JobMsg::Downloaded(id),
                 Err(e) => JobMsg::Failed(format!("{e:#}")),
             });
         });
@@ -603,19 +605,21 @@ impl App {
             let mut go = false;
             let mut download = false;
             ui::card(ui, |ui| {
-                ui::card_header(ui, &self.grad, "1", "Transkrypcja", "Whisper na GPU lub CPU, czasy każdego słowa");
+                ui::card_header(ui, &self.grad, "1", "Transkrypcja", "Whisper lub tinyasr, czasy każdego słowa");
+                let project_lang = self.loaded.as_ref().map_or("auto".to_string(), |l| l.project.language.clone());
                 ui.label(RichText::new("Model").color(MUTED).size(12.5));
                 let cur = transcribe::MODELS.iter().find(|m| m.id == self.model).map_or(self.model.clone(), |m| m.label.to_string());
                 egui::ComboBox::from_id_salt("model").width(ui.available_width()).selected_text(cur).show_ui(ui, |ui| {
                     for m in transcribe::MODELS {
-                        let ok = transcribe::model_installed(m.id);
+                        let ok = transcribe::model_installed(m.id, &project_lang);
                         let txt = RichText::new(format!("{}  {}  ·  {} MB", if ok { "✔" } else { "  " }, m.label, m.mb)).color(if ok { TEXT } else { MUTED });
                         ui.selectable_value(&mut self.model, m.id.to_string(), txt);
                     }
                 });
-                let installed = transcribe::model_installed(&self.model);
+                let is_tiny = self.model == tiny::ID;
+                let installed = transcribe::model_installed(&self.model, &project_lang);
                 if !installed {
-                    let mb = transcribe::MODELS.iter().find(|m| m.id == self.model).map_or(0, |m| m.mb);
+                    let mb = transcribe::download_mb(&self.model, &project_lang);
                     download = ui::ghost_button(ui, &format!("↓  Pobierz model  ·  {mb} MB"), !busy).clicked();
                 }
                 ui.add_space(2.0);
@@ -626,16 +630,20 @@ impl App {
                     transcribe::Device::Gpu(i) => format!("GPU · {}", gpus.get(i).map_or("?", String::as_str)),
                     transcribe::Device::Cpu => format!("Procesor (CPU) · {} wątków", transcribe::threads(false)),
                 };
-                egui::ComboBox::from_id_salt("device").width(ui.available_width()).selected_text(dev_name(self.device, &self.gpus)).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.device, transcribe::Device::Auto, "Auto (karta graficzna, gdy jest)");
-                    for i in 0..self.gpus.len() {
-                        ui.selectable_value(&mut self.device, transcribe::Device::Gpu(i), format!("GPU {i} · {} ({})", self.gpus[i], transcribe::GPU_BACKEND));
+                if is_tiny {
+                    ui.label(RichText::new("Procesor (CPU). tinyasr nie potrzebuje karty graficznej.").color(MUTED).size(11.5));
+                } else {
+                    egui::ComboBox::from_id_salt("device").width(ui.available_width()).selected_text(dev_name(self.device, &self.gpus)).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.device, transcribe::Device::Auto, "Auto (karta graficzna, gdy jest)");
+                        for i in 0..self.gpus.len() {
+                            ui.selectable_value(&mut self.device, transcribe::Device::Gpu(i), format!("GPU {i} · {} ({})", self.gpus[i], transcribe::GPU_BACKEND));
+                        }
+                        ui.selectable_value(&mut self.device, transcribe::Device::Cpu, format!("Procesor (CPU) · {} wątków", transcribe::threads(false)));
+                    });
+                    if self.gpus.is_empty() {
+                        let why = if transcribe::GPU_BACKEND.is_empty() { "Ta wersja liczy tylko na procesorze. Pobierz wersję „gpu”, aby użyć karty graficznej." } else { "Nie znaleziono karty graficznej — liczy procesor." };
+                        ui.label(RichText::new(why).color(MUTED).size(11.5));
                     }
-                    ui.selectable_value(&mut self.device, transcribe::Device::Cpu, format!("Procesor (CPU) · {} wątków", transcribe::threads(false)));
-                });
-                if self.gpus.is_empty() {
-                    let why = if transcribe::GPU_BACKEND.is_empty() { "Ta wersja liczy tylko na procesorze. Pobierz wersję „gpu”, aby użyć karty graficznej." } else { "Nie znaleziono karty graficznej — liczy procesor." };
-                    ui.label(RichText::new(why).color(MUTED).size(11.5));
                 }
                 let Some(l) = self.loaded.as_mut() else {
                     ui.label(RichText::new("Najpierw otwórz wideo.").color(MUTED));
@@ -643,16 +651,28 @@ impl App {
                 };
                 ui.add_space(2.0);
                 ui.label(RichText::new("Język").color(MUTED).size(12.5));
-                let lang = transcribe::LANGUAGES.iter().find(|(c, _)| *c == l.project.language).map_or(l.project.language.clone(), |(_, n)| n.to_string());
+                let langs: Vec<(&str, &str)> = if is_tiny { tiny::languages().collect() } else { transcribe::LANGUAGES.to_vec() };
+                // Po powrocie z tinyasr do Whispera język spoza jego listy zamień na wykrywanie.
+                if !is_tiny && tiny::languages().any(|x| x.0 == l.project.language) && !langs.iter().any(|x| x.0 == l.project.language) {
+                    l.project.language = "auto".into();
+                }
+                let lang = langs.iter().find(|x| x.0 == l.project.language).map_or(l.project.language.clone(), |x| x.1.to_string());
                 egui::ComboBox::from_id_salt("lang").width(ui.available_width()).selected_text(lang).show_ui(ui, |ui| {
-                    for (c, n) in transcribe::LANGUAGES {
-                        ui.selectable_value(&mut l.project.language, c.to_string(), *n);
+                    for (c, n) in langs {
+                        ui.selectable_value(&mut l.project.language, c.to_string(), n);
                     }
                 });
+                if is_tiny && l.project.language == "auto" {
+                    ui.label(RichText::new("Model wykrytego języka (30–40 MB) pobierze się sam przy pierwszym użyciu.").color(MUTED).size(11.5));
+                }
                 ui.add_space(2.0);
                 ui.label(RichText::new("Słownik (nazwy, trudne słowa)").color(MUTED).size(12.5));
                 ui.add(egui::TextEdit::singleline(&mut l.project.prompt).hint_text("np. TranscribVision, Kowalski, FFmpeg").desired_width(ui.available_width()).margin(egui::Margin::symmetric(8, 6)));
-                ui::toggle_row(ui, "Tłumacz na angielski", &mut l.project.translate);
+                if is_tiny {
+                    ui.label(RichText::new("Tłumaczenie na angielski działa tylko z modelami Whisper.").color(MUTED).size(11.5));
+                } else {
+                    ui::toggle_row(ui, "Tłumacz na angielski", &mut l.project.translate);
+                }
                 ui::toggle_row(ui, "Dokładniej (wolniej)", &mut self.beam);
                 ui.horizontal(|ui| {
                     ui.label("Liczba mówców");
